@@ -973,15 +973,9 @@ fn lane_plan(
     ))?;
     // Only greedy lanes can use a certified multi-lane decode plan.
     let decode_width = if special { 1 } else { max_width };
-    let mut has_nax_sdpa = Some(has_nax_sdpa);
-    let mut nax_sdpa_val = None;
-    let mut check_nax_sdpa = || *nax_sdpa_val.get_or_insert_with(|| has_nax_sdpa.take().expect("once")());
     let (plan, use_external_draft) = if external_draft {
-        let mut plan = precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
+        let plan = precision::try_resolve_for_draft(mode, kind, budget, decode_width, true)
             .map_err(|err| ("precision_plan", err))?;
-        if plan.contains(Plan::K_QWEN27_ROT4_KV) {
-            plan = plan.admit_qwen27_rot4_kv(kind, check_nax_sdpa());
-        }
         let explicit_bits = if mode == PrecisionMode::Exact {
             Plan::EXACT
         } else {
@@ -994,10 +988,10 @@ fn lane_plan(
                 return Err(("precision_plan", format!("--draft-model does not support precision plan {plan:?} for {kind:?}")));
             }
             let plan = precision::admit_dflash2_nax_with_explicit(plan, explicit_bits, (max_width, special, observe_margins),
-                has_dflash_qmv, check_nax_sdpa).map_err(|err| ("precision_plan", err))?;
+                has_dflash_qmv, has_nax_sdpa).map_err(|err| ("precision_plan", err))?;
             return Ok((plan, true));
         }
-        let plan = if special { plan.for_sampled_decode() } else { plan };
+        let plan = if special && plan == Plan::C_VERIFY_NAX_SDPA { Plan::EXACT } else { plan };
         external_draft_plan(
             mode,
             kind,
@@ -1006,15 +1000,12 @@ fn lane_plan(
             !special && explicit_bits.is_exact(),
             mtp_loaded,
             has_nax_verify,
-            check_nax_sdpa,
+            has_nax_sdpa,
             plan,
         )?
     } else {
-        let mut plan = text_engine::try_lane_plan(kind, mode, budget, decode_width)
+        let plan = text_engine::try_lane_plan(kind, mode, budget, decode_width)
             .map_err(|err| ("precision_plan", err))?;
-        if plan.contains(Plan::K_QWEN27_ROT4_KV) {
-            plan = plan.admit_qwen27_rot4_kv(kind, check_nax_sdpa());
-        }
         (plan, false)
     };
     let plan = if special && !use_external_draft {
@@ -1219,8 +1210,7 @@ fn admit<'model>(
             .map_err(|err| ("dflash2", err.to_string()))?;
     }
     let mtp_greedy = !special || lane_core.supports_constrained_mtp(model.kind());
-    let mtp_sampled = lane_core.supports_sampled_mtp(model.supports_sampled_mtp(), mode)
-        && plan.for_decode().is_exact();
+    let mtp_sampled = lane_core.supports_sampled_mtp(model.supports_sampled_mtp(), mode);
     let mtp = !use_external_draft
         && !matches!(model.kind(), precision::ModelKind::Inkling2 | precision::ModelKind::Ernie55)
         && text_engine::session_mtp(model.kind(), model.mtp_loaded(), plan, mtp_greedy || mtp_sampled);
@@ -2159,8 +2149,7 @@ fn select_decode_tick_slots(
     let effective = precision::effective_decode_plans_with_nax_guard(&raw_plans, |i| {
         let slot = active[i].0;
         guard_nax(slot) && !(slot_count == 1 && !observe_margins
-            && raw_plans[i].without(Plan::K_QWEN27_ROT4_KV) == Plan::DFLASH2_NAX_VERIFY
-            && dflash2_ready(slot) == (true, true))
+            && raw_plans[i] == Plan::DFLASH2_NAX_VERIFY && dflash2_ready(slot) == (true, true))
     });
     let plan = rotation.choose(&effective)?;
     let mut ready = Vec::with_capacity(active.len());
@@ -2641,7 +2630,7 @@ fn decode_dflash2_qwen27_batch<'model>(
     let qmv_before = plan.contains(Plan::C_VERIFY_NAX_QMV)
         .then(|| dflash2_qmv_verify_calls(width));
     let mut result = model.dflash2_verify_qwen27_batch(&mut inputs);
-    let retry_exact = plan.intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV))
+    let retry_exact = plan.intersects(Plan::DFLASH2_NAX_VERIFY)
         && result.as_ref().is_err_and(|err| err.is_nonfinite_mtp_logits());
     if retry_exact {
         for (session, _, _, _) in &mut inputs {
@@ -2813,7 +2802,7 @@ fn decode_dflash2_step<'model>(
     } else {
         lane.session.dflash2_verify_step(token, remaining, &lane.core.spec)
     };
-    let result = if lane.plan.intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV))
+    let result = if lane.plan.intersects(Plan::DFLASH2_NAX_VERIFY)
         && result.as_ref().is_err_and(|err| err.is_dflash2_nonfinite())
     {
         lane.session.set_plan(Plan::EXACT)?;
@@ -2836,9 +2825,8 @@ fn decode_dflash2_step<'model>(
         Ok(step) => {
             lane.record_decode(1, elapsed);
             let warmup = lane.warmup;
-            lane.guard.decoded_lossy |= (lane.plan.contains(Plan::C_VERIFY_NAX_SDPA)
-                && !lane.plan.contains(Plan::C_VERIFY_NAX_QMV))
-                || lane.plan.contains(Plan::K_QWEN27_ROT4_KV);
+            lane.guard.decoded_lossy |= lane.plan.contains(Plan::C_VERIFY_NAX_SDPA)
+                && !lane.plan.contains(Plan::C_VERIFY_NAX_QMV);
             if !lane.plan.for_decode().is_exact()
                 && previous_verify_steps.is_some_and(|steps| {
                     lane.session.dflash2_stats().verify_steps

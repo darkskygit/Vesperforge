@@ -674,8 +674,7 @@ def summarize(records, plan=0, external_draft=False, *, catalog):
             by_op[op].append(record)
     summary = {"errors": errors}
     has_dflash = external_draft or any("dflash_verify_rows" in r for r in records)
-    rot4_kv = bool(plan & catalog["plans"].get("K_QWEN27_ROT4_KV", 0))
-    nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"]) and not rot4_kv
+    nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"])
     nax_projections = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"])
     dflash_sdpa = nax_sdpa and has_dflash
     dflash_qmv = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"]) and has_dflash
@@ -927,10 +926,9 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog, objective
                             present and not mtp["divergent"]))
         checks.append(check("mtp_verify_exercised", mtp and mtp["unexercised"], [],
                             present and not mtp["invalid"] and not mtp["unexercised"]))
-    rot4_kv = bool(plan & catalog["plans"].get("K_QWEN27_ROT4_KV", 0))
-    nax_sdpa = bool(plan & catalog["plans"]["C_VERIFY_NAX_SDPA"]) and not rot4_kv
+    sdpa_bit = catalog["plans"]["C_VERIFY_NAX_SDPA"]
     nax_projections = bool(plan & catalog["plans"]["C_VERIFY_NAX_QMV"])
-    if nax_projections or nax_sdpa:
+    if nax_projections or plan & sdpa_bit:
         for stage in ("width", "mtp"):
             if stage in required or stage in summary:
                 evidence = summary.get(stage)
@@ -938,7 +936,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog, objective
                 if nax_projections:
                     checks.append(check(f"{stage}_nax_verify_exercised", evidence and evidence["nax_unexercised"], [],
                                         present and not evidence["nax_unexercised"]))
-                if nax_sdpa:
+                if plan & sdpa_bit:
                     checks.append(check(f"{stage}_nax_sdpa_exercised",
                                         evidence and evidence["nax_sdpa_unexercised"], [],
                                         present and not evidence["nax_sdpa_unexercised"]))
@@ -948,7 +946,7 @@ def verdict(lossy_class, summary, required=STAGES, plan=0, *, catalog, objective
                 skip_bit_exact = (
                     stage == "width"
                     and "dflash_verify_exercised" in summary
-                    and (nax_sdpa or nax_projections)
+                    and (bool(plan & sdpa_bit) or nax_projections)
                 )
                 if not skip_bit_exact:
                     checks.append(check(f"{stage}_bit_exact_inconsistent",

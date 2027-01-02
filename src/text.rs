@@ -5831,7 +5831,7 @@ impl TextModel {
         });
         if let Err(err) = result {
             if matches!(route, DFlash2BatchRoute::Qwen27 | DFlash2BatchRoute::Flash)
-                && plan.intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV))
+                && plan.intersects(Plan::DFLASH2_NAX_VERIFY)
                 && err.is_nonfinite_mtp_logits()
             {
                 for (session, _, _, _) in lanes.iter_mut() {
@@ -6975,7 +6975,6 @@ impl TextSession<'_> {
         }
         plan = plan.admit_nax_sdpa(|| self.model.has_nax_sdpa());
         plan = plan.admit_dsv41_prefill(self.model.kind, self.model.has_dsv41_prefill_nax());
-        plan = plan.admit_qwen27_rot4_kv(self.model.kind, self.model.has_nax_sdpa());
         self.plan = plan;
         self.guard_nax_width = guard;
         Ok(())
@@ -7610,11 +7609,10 @@ impl TextSession<'_> {
         let chunk_rows = self.prefill_schedule().max_chunk_rows();
         let configured = forced_pages.or_else(configured_qsa_snapshot_slots);
         let available = crate::bench_memory::live_memory_pressure().map(|(available, _)| available);
-        let plan = plan_snapshot_prefill_growth_for_plan(
+        let plan = plan_snapshot_prefill_growth_with(
             self.model.kind,
             self.kv_limits(0),
             self.mtp,
-            self.plan,
             restored,
             &tokens,
             paged_layers,
@@ -7758,14 +7756,7 @@ impl TextSession<'_> {
     }
 
     fn projected_kv_growth(&self, current: usize, projected: usize) -> u64 {
-        projected_kv_growth_for_plan(
-            self.model.kind,
-            current,
-            projected,
-            self.kv_limits(current),
-            self.mtp,
-            self.plan,
-        )
+        projected_kv_growth(self.model.kind, current, projected, self.kv_limits(current), self.mtp)
     }
 
     fn probe_kv_growth(&self, current: usize, projected: usize) -> Result<(), TextError> {
@@ -8418,11 +8409,6 @@ impl TextSession<'_> {
                 "sampled MTP drafting requires finite positive temperature and finite presence penalty".into(),
             ));
         }
-        if !self.plain_decode_plan().for_sampled_decode().for_decode().is_exact() {
-            return Err(TextError::other(
-                "sampled MTP drafting requires an exact precision plan".into(),
-            ));
-        }
         self.check_ids(&[token], self.consumed)?;
         let abs_pos = self.consumed as u64 + 1;
         let seen0 = (spec.presence_penalty != 0.0).then(|| self.build_seen_with_token(token));
@@ -8847,8 +8833,7 @@ impl TextSession<'_> {
                         | "non-finite Inkling2 DFlash2 decode logits"
                 );
             self.ready = inkling2_rolled_back
-                || (plan.intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV))
-                    && err.is_dflash2_nonfinite());
+                || (plan.intersects(Plan::DFLASH2_NAX_VERIFY) && err.is_dflash2_nonfinite());
             return Err(err);
         }
         if count > 0
@@ -10762,7 +10747,6 @@ fn plan_snapshot_prefill_growth(
     )
 }
 
-#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plan_snapshot_prefill_growth_with(
     kind: ModelKind,
@@ -10776,37 +10760,8 @@ fn plan_snapshot_prefill_growth_with(
     live_promote: bool,
     chunk_rows: usize,
 ) -> SnapshotPrefillPlan {
-    plan_snapshot_prefill_growth_for_plan(
-        kind,
-        limits,
-        mtp,
-        Plan::EXACT,
-        restored,
-        tokens,
-        paged_layers,
-        configured_slots,
-        available_memory,
-        live_promote,
-        chunk_rows,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn plan_snapshot_prefill_growth_for_plan(
-    kind: ModelKind,
-    limits: Option<(usize, usize)>,
-    mtp: bool,
-    plan: Plan,
-    restored: usize,
-    tokens: &[u32],
-    paged_layers: Option<u64>,
-    configured_slots: Option<usize>,
-    available_memory: Option<u64>,
-    live_promote: bool,
-    chunk_rows: usize,
-) -> SnapshotPrefillPlan {
     let total_tokens = tokens.len();
-    let resident_growth = projected_kv_growth_for_plan(kind, 0, total_tokens, limits, mtp, plan);
+    let resident_growth = projected_kv_growth(kind, 0, total_tokens, limits, mtp);
     if let Some(layers) = paged_layers {
         let demand_pages = qsa_snapshot_slots_demand(
             restored,
@@ -10845,24 +10800,12 @@ fn recommended_working_set() -> u64 {
 }
 
 // Use the capacity guaranteed by the initialized rows. A prior resize may have reserved more.
-#[cfg(test)]
 fn projected_kv_growth(
     kind: ModelKind,
     current: usize,
     projected: usize,
     limits: Option<(usize, usize)>,
     mtp: bool,
-) -> u64 {
-    projected_kv_growth_for_plan(kind, current, projected, limits, mtp, Plan::EXACT)
-}
-
-fn projected_kv_growth_for_plan(
-    kind: ModelKind,
-    current: usize,
-    projected: usize,
-    limits: Option<(usize, usize)>,
-    mtp: bool,
-    plan: Plan,
 ) -> u64 {
     let (old_limit, limit) = limits.unwrap_or((usize::MAX, usize::MAX));
     let rows = kv_capacity_growth_rows(current, projected, old_limit, limit);
@@ -10883,32 +10826,7 @@ fn projected_kv_growth_for_plan(
             } as u64;
             (layers + mtp) * (rows * (2 * 256 * 2 * 2) + blocks * 128 * 2)
         }
-        ModelKind::Qwen27 if plan.contains(Plan::K_QWEN27_ROT4_KV) => {
-            const SINK: usize = 128;
-            const FULL_BF16_BYTES: u64 = 16 * 4 * 256 * 2 * 2;
-            const MTP_BF16_BYTES: u64 = 4 * 256 * 2 * 2;
-            let sink_rows = (if projected > 0 { limit.min(SINK) } else { 0 })
-                .saturating_sub(if current > 0 { old_limit.min(SINK) } else { 0 }) as u64;
-            let old_limit_rot = if old_limit == usize::MAX {
-                usize::MAX
-            } else {
-                old_limit.saturating_sub(SINK)
-            };
-            let limit_rot = if limit == usize::MAX {
-                usize::MAX
-            } else {
-                limit.saturating_sub(SINK)
-            };
-            let rot_rows = kv_capacity_growth_rows(
-                current.saturating_sub(SINK),
-                projected.saturating_sub(SINK),
-                old_limit_rot,
-                limit_rot,
-            );
-            let mtp_bytes = if mtp != 0 { rows * MTP_BF16_BYTES } else { 0 };
-            sink_rows * FULL_BF16_BYTES + rot_rows * QWEN27_ROT4_KV_BYTES_PER_TOKEN + mtp_bytes
-        }
-        ModelKind::Qwen27 => rows * qwen27_kv_bytes_per_token_for_plan(mtp != 0, plan),
+        ModelKind::Qwen27 => rows * qwen27_kv_bytes_per_token(mtp != 0),
         ModelKind::Glm53 => {
             let pools = kv_capacity_growth_rows(
                 current / 4,
@@ -10923,23 +10841,8 @@ fn projected_kv_growth_for_plan(
     }
 }
 
-/// Rotated 4-bit KV bytes per token for Qwen3.8-27B full attention layers (16 layers x 4 heads x 260 B).
-pub const QWEN27_ROT4_KV_BYTES_PER_TOKEN: u64 = 16 * 4 * 260;
-
-/// KV bytes per token for Qwen3.8-27B under `plan`, keeping the single MTP layer in BF16.
-pub fn qwen27_kv_bytes_per_token_for_plan(mtp: bool, plan: Plan) -> u64 {
-    const LAYER_BF16_BYTES: u64 = 4 * 256 * 2 * 2;
-    let full_layers = if plan.contains(Plan::K_QWEN27_ROT4_KV) {
-        QWEN27_ROT4_KV_BYTES_PER_TOKEN
-    } else {
-        16 * LAYER_BF16_BYTES
-    };
-    full_layers + u64::from(mtp) * LAYER_BF16_BYTES
-}
-
-#[cfg(test)]
 pub(crate) fn qwen27_kv_bytes_per_token(mtp: bool) -> u64 {
-    qwen27_kv_bytes_per_token_for_plan(mtp, Plan::EXACT)
+    (16 + u64::from(mtp)) * (4 * 256 * 2 * 2)
 }
 
 fn kv_capacity_bucket(end: usize) -> u64 {
@@ -15317,63 +15220,6 @@ mod tests {
                            _ => 156 * bytes + 200 * index_bytes,
                        });
         }
-    }
-
-    #[test]
-    fn qwen27_rot4_kv_projected_growth_and_snapshot_identity_isolation() {
-        let rot4 = Plan::K_QWEN27_ROT4_KV;
-        assert_eq!(QWEN27_ROT4_KV_BYTES_PER_TOKEN, 16_640);
-        assert_eq!(qwen27_kv_bytes_per_token_for_plan(false, Plan::EXACT), 65_536);
-        assert_eq!(qwen27_kv_bytes_per_token_for_plan(true, Plan::EXACT), 69_632);
-        assert_eq!(qwen27_kv_bytes_per_token_for_plan(false, rot4), 16_640);
-        assert_eq!(qwen27_kv_bytes_per_token_for_plan(true, rot4), 20_736);
-        let sink_delta = 128 * (65_536 - QWEN27_ROT4_KV_BYTES_PER_TOKEN);
-        assert_eq!(sink_delta, 6_258_688);
-        assert_eq!(
-            projected_kv_growth_for_plan(ModelKind::Qwen27, 0, 128, None, false, rot4),
-            128 * 65_536
-        );
-        assert_eq!(
-            projected_kv_growth_for_plan(ModelKind::Qwen27, 128, 129, None, false, rot4),
-            256 * 16_640
-        );
-        assert_eq!(
-            projected_kv_growth_for_plan(ModelKind::Qwen27, 65_664, 65_665, None, false, rot4),
-            1_090_519_040
-        );
-        assert_eq!(
-            projected_kv_growth_for_plan(ModelKind::Qwen27, 0, 204_800, Some((204_800, 204_800)), false, rot4),
-            204_800 * 16_640 + sink_delta
-        );
-        assert_eq!(
-            projected_kv_growth_for_plan(ModelKind::Qwen27, 0, 204_800, Some((204_800, 204_800)), true, rot4),
-            204_800 * 20_736 + sink_delta
-        );
-        assert_eq!(
-            projected_kv_growth_for_plan(ModelKind::Qwen27, 0, 204_800, Some((204_800, 204_800)), false, Plan::EXACT),
-            204_800 * 65_536
-        );
-
-        let layout = TextLayout {
-            kind: ModelKind::Qwen27,
-            mtp: true,
-            schedule: PrefillChunks::Bounded(4096),
-            source_weights: Some([1; 32]),
-            effective_weights: [2; 32],
-            bos_sink_guard: false,
-        };
-        let exact_id = layout.snapshot_identity_for_mode(Plan::EXACT, PrecisionMode::Exact, true, false);
-        let auto_id = layout.snapshot_identity_for_mode(Plan::DFLASH2_NAX_VERIFY, PrecisionMode::Auto, true, false);
-        let fast_id = layout.snapshot_identity_for_mode(Plan::DFLASH2_NAX_VERIFY, PrecisionMode::Fast, true, false);
-        let rot4_auto_id = layout.snapshot_identity_for_mode(rot4, PrecisionMode::Auto, true, false);
-        let rot4_veryfast_id = layout.snapshot_identity_for_mode(rot4, PrecisionMode::VeryFast, true, false);
-        assert_eq!(exact_id, auto_id);
-        assert_eq!(exact_id, fast_id);
-        assert_ne!(rot4_auto_id, exact_id);
-        assert_ne!(rot4_auto_id, auto_id);
-        assert_ne!(rot4_auto_id, fast_id);
-        assert_ne!(rot4_veryfast_id, exact_id);
-        assert_ne!(rot4_veryfast_id, rot4_auto_id);
     }
 
     #[test]

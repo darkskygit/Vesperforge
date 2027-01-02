@@ -55,7 +55,7 @@ using Dtype = mx::Dtype;
 inline constexpr int64_t block_tokens = 256;
 inline constexpr uint32_t block_magic = 0x42534656;   // "VFSB"
 inline constexpr uint32_t anchor_magic = 0x41534656;  // "VFSA"
-inline constexpr uint32_t version = 3;
+inline constexpr uint32_t version = 2;
 inline constexpr size_t hot_alignment = 16384;
 static_assert(block_tokens == qsa_paged::pages_per_block * qsa_paged::page_rows);
 static_assert(qsa_paged::cell_bytes == 65536);
@@ -405,33 +405,8 @@ void ple(Op& op, PleCache& cache, const std::function<ple_detail::HashTables()>&
 template<class Op>
 void dense(Op& op, qwen35::Cache& cache, RowMap map) {
     attention(op, cache.delta, map);
-    bool rot4 = cache.rot4.has_value();
-    scalar(op, rot4);
-    if (rot4 && !cache.rot4) {
-        cache.keys.reset();
-        cache.values.reset();
-        cache.rot4.emplace();
-    } else if (!rot4 && cache.rot4) {
-        cache.rot4.reset();
-    }
-    const int bf16_rows = rot4 ? 0 : cache.length;
-    const int rot_rows = rot4 ? std::max(0, cache.length - qwen27_rot4_kv::kSinkTokens) : 0;
-    const RowMap rot_map{map.stride, map.offset - qwen27_rot4_kv::kSinkTokens};
-    op.rows(kv_rows(cache.keys, bf16_rows, map));
-    op.rows(kv_rows(cache.values, bf16_rows, map));
-    std::optional<Array> empty;
-    auto& sink_k = cache.rot4 ? cache.rot4->sink_keys : empty;
-    auto& sink_v = cache.rot4 ? cache.rot4->sink_values : empty;
-    auto& kp = cache.rot4 ? cache.rot4->k_packed : empty;
-    auto& ks = cache.rot4 ? cache.rot4->k_scale : empty;
-    auto& vp = cache.rot4 ? cache.rot4->v_packed : empty;
-    auto& vs = cache.rot4 ? cache.rot4->v_scale : empty;
-    op.state(sink_k);
-    op.state(sink_v);
-    op.rows(kv_rows(kp, rot_rows, rot_map));
-    op.rows(kv_rows(ks, rot_rows, rot_map));
-    op.rows(kv_rows(vp, rot_rows, rot_map));
-    op.rows(kv_rows(vs, rot_rows, rot_map));
+    op.rows(kv_rows(cache.keys, cache.length, map));
+    op.rows(kv_rows(cache.values, cache.length, map));
     scalar(op, cache.length);
 }
 

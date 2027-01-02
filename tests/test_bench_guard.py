@@ -165,7 +165,6 @@ class BenchGuardTest(unittest.TestCase):
             ("C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA", 0x30_0000),
             ("Plan(0x30_0000: C_VERIFY_NAX_QMV|C_VERIFY_NAX_SDPA)", 0x30_0000),
             ("C_DS41_PREFILL", 0x40_0000),
-            ("K_QWEN27_ROT4_KV", 0x100),
             ("K_DS41_PREFILL_INT8", 0x400),
             ("C_DS41_PREFILL|K_DS41_PREFILL_INT8", 0x40_0400),
         ):
@@ -1356,41 +1355,6 @@ class ReceiptGuardrailTest(unittest.TestCase):
             )
             self.assertFalse(ok, (bad_key, bad_val))
             self.assertTrue(any(code in v for v in violations), violations)
-
-    def test_dflash_rot4_kv_stacked_plan_exempts_bf16_sdpa_and_checks_request_plan(self) -> None:
-        stacked_rot4 = 0x30_0100
-        receipt = {
-            "max_active_sessions": 1,
-            "nax_verify_qmv_calls_by_width": [0, 0, 0, 0, 0, 0, 0, 0, 12],
-            "nax_verify_qmv_calls_8": 12,
-            "nax_verify_sdpa_calls_by_width": [0] * 33,
-        }
-        ext = {"resident_quant": "oq4_g64_bf16_codebooks", "block_size": 8}
-        self.assertEqual(bench_guard._dflash_qmv_evidence(receipt, ext, stacked_rot4), [])
-        self.assertTrue(
-            any(
-                "MISSING_EXTERNAL_DRAFT_NAX_SDPA" in v
-                for v in bench_guard._dflash_qmv_evidence(receipt, ext, 0x30_0000)
-            )
-        )
-        self.assertEqual(
-            bench_guard._dflash_request_plan_violations(
-                [{"verify_plan_bits": stacked_rot4, "plan_bits": stacked_rot4}],
-                stacked_rot4,
-            ),
-            [],
-        )
-        split_violations = bench_guard._dflash_request_plan_violations(
-            [
-                {"verify_plan_bits": 0x10_0100, "plan_bits": 0x10_0100},
-                {"verify_plan_bits": 0x20_0100, "plan_bits": 0x20_0100},
-            ],
-            stacked_rot4,
-        )
-        self.assertTrue(
-            any("full stacked plan 0x300100" in v for v in split_violations),
-            split_violations,
-        )
 
 
 if __name__ == "__main__":

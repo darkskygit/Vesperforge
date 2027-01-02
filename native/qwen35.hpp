@@ -5,7 +5,6 @@
 #include "row_contiguous.hpp"
 #include "attention.hpp"
 #include "qwen27_pair_sdpa.hpp"
-#include "qwen27_rot4_kv.hpp"
 
 #include <algorithm>
 #include <array>
@@ -38,29 +37,9 @@ struct Cache {
     AttentionCache delta;
     std::optional<Array> keys;
     std::optional<Array> values;
-    std::optional<qwen27_rot4_kv::Cache> rot4;
     int length = 0;
     int max_capacity = 0;
 };
-
-inline bool use_rot4_kv(const Cache& cache) {
-    return precision::current().has(precision::k_qwen27_rot4_kv) || cache.rot4.has_value();
-}
-
-inline bool rot4_exact_replay(const Cache& cache) {
-    return !precision::current().has(precision::k_qwen27_rot4_kv) && cache.rot4.has_value();
-}
-
-inline void ensure_rot4(Cache& cache) {
-    if (!cache.rot4) {
-        if (cache.length > 0) {
-            throw std::logic_error("cannot enable rot4 KV on a non-empty BF16 cache");
-        }
-        cache.keys.reset();
-        cache.values.reset();
-        cache.rot4.emplace();
-    }
-}
 
 // Keep native MLX head-major K/V storage and feed SDPA only the initialized prefix.
 inline Array append_kv(std::optional<Array>& buffer, const Array& block, int past,
@@ -376,16 +355,6 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
                         const Array& positions, Cache& cache,
                         const attention_detail::RotaryEmbedding& rotary) {
     const int rows = inputs.qg.shape(0);
-    if (use_rot4_kv(cache)) {
-        auto [q, k_hm] = full_qk_norm_rope(
-            weights, name, inputs.qg, inputs.k, positions, rotary, false);
-        auto v_hm = mx::transpose(mx::reshape(inputs.v, {rows, kv_heads, head_dim}), {1, 0, 2});
-        const int past = cache.length;
-        ensure_rot4(cache);
-        qwen27_rot4_kv::append_kv(*cache.rot4, k_hm, v_hm, past, cache.max_capacity);
-        cache.length += rows;
-        return qwen27_rot4_kv::attend_gated(q, inputs.qg, *cache.rot4, past, rot4_exact_replay(cache));
-    }
     const bool q_head_major = rows > 1;
     auto [q, k_hm] = full_qk_norm_rope(
         weights, name, inputs.qg, inputs.k, positions, rotary, q_head_major);
@@ -440,9 +409,6 @@ inline Array full_state(const Weights& weights, const std::string& name, const F
 }
 
 inline Array full_state_rows_attend(const Array& q, const Array& qg, const Cache& cache, int past) {
-    if (cache.rot4.has_value()) {
-        return qwen27_rot4_kv::attend_gated(q, qg, *cache.rot4, past, rot4_exact_replay(cache));
-    }
     const int rows = q.shape(0);
     std::vector<Array> attended;
     attended.reserve(rows);
@@ -468,9 +434,6 @@ inline Array full_state_rows_attend(const Array& q, const Array& qg, const Cache
 // decode. The caller sets `cache.length` once it knows how many rows to commit.
 inline Array full_state_pair_attend(const Array& q, const Array& qg, const Cache& cache,
                                     int past, bool causal) {
-    if (cache.rot4.has_value()) {
-        return qwen27_rot4_kv::attend_gated(q, qg, *cache.rot4, past, rot4_exact_replay(cache));
-    }
     constexpr int rows = 2;
     if (causal) {
         if (auto fused = qwen27_pair_sdpa::attend_gated(
@@ -501,12 +464,6 @@ inline Array full_state_pair(const Weights& weights, const std::string& name,
         weights, name, inputs.qg, inputs.k, positions, rotary, false);
     auto v = mx::reshape(inputs.v, {rows, kv_heads, head_dim});
     const int past = cache.length;
-    if (use_rot4_kv(cache)) {
-        ensure_rot4(cache);
-        qwen27_rot4_kv::append_kv(*cache.rot4, k_hm, mx::transpose(v, {1, 0, 2}),
-                                  past, cache.max_capacity);
-        return full_state_pair_attend(q, inputs.qg, cache, past, causal);
-    }
     bool grew = false;
     bool retired_slab = false;
     std::vector<Array> release_slabs;
@@ -541,52 +498,6 @@ inline Array full_state_pair_batch(const Weights& weights, const std::string& na
         weights, name, inputs.qg, inputs.k, positions, rotary, false);
     auto v = mx::reshape(inputs.v, {total_rows, kv_heads, head_dim});
     auto v_hm = mx::transpose(v, {1, 0, 2});
-
-    bool any_rot4 = false;
-    bool all_rot4 = true;
-    for (int n = 0; n < width; ++n) {
-        const bool lane_rot4 = use_rot4_kv(*lanes[n].cache);
-        any_rot4 |= lane_rot4;
-        all_rot4 &= lane_rot4;
-    }
-    if (any_rot4) {
-        std::array<int, qwen27_rot4_kv::max_lanes> pasts{};
-        std::array<const qwen27_rot4_kv::Cache*, qwen27_rot4_kv::max_lanes> rot_caches{};
-        for (int n = 0; n < width; ++n) {
-            auto& cache = *lanes[n].cache;
-            pasts[n] = cache.length;
-            auto k_lane = mx::slice(k_hm, {0, 2 * n, 0}, {kv_heads, 2 * n + 2, head_dim});
-            auto v_lane = mx::slice(v_hm, {0, 2 * n, 0}, {kv_heads, 2 * n + 2, head_dim});
-            if (use_rot4_kv(cache)) {
-                ensure_rot4(cache);
-                qwen27_rot4_kv::append_kv(*cache.rot4, k_lane, v_lane, pasts[n], cache.max_capacity);
-                rot_caches[n] = &*cache.rot4;
-            } else {
-                bool grew = false;
-                bool retired_slab = false;
-                std::vector<Array> release_slabs;
-                append_kv(cache.keys, k_lane, pasts[n], cache.max_capacity,
-                          &grew, &release_slabs, &retired_slab);
-                append_kv(cache.values, v_lane, pasts[n], cache.max_capacity,
-                          &grew, &release_slabs, &retired_slab);
-                attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab,
-                                                        cache.keys, cache.values);
-            }
-        }
-        if (all_rot4 && precision::current().has(precision::k_qwen27_rot4_kv)) {
-            return qwen27_rot4_kv::attend_gated_nax_batch(
-                q, inputs.qg, {rot_caches.data(), lanes.size()}, {pasts.data(), lanes.size()}, 2);
-        }
-        std::vector<Array> states;
-        states.reserve(width);
-        for (int n = 0; n < width; ++n) {
-            auto q_lane = mx::slice(q, {2 * n, 0, 0}, {2 * n + 2, query_heads, head_dim});
-            auto qg_lane = mx::slice(inputs.qg, {2 * n, 0}, {2 * n + 2, 2 * query_width});
-            states.push_back(full_state_pair_attend(q_lane, qg_lane, *lanes[n].cache,
-                                                    pasts[n], lanes[n].causal));
-        }
-        return mx::concatenate(std::move(states), 0);
-    }
 
     std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
     std::array<const Array*, qwen27_pair_sdpa::max_lanes> ks{};
@@ -633,16 +544,7 @@ inline Array full_state_rows_batch(const Weights& weights, const std::string& na
                                    const FullInputs& inputs, const Array& positions,
                                    std::span<Cache* const> lanes, int rows_per_lane,
                                    const attention_detail::RotaryEmbedding& rotary) {
-    bool any_rot4 = false;
-    bool all_rot4 = !lanes.empty();
-    for (auto* cache : lanes) {
-        const bool lane_rot4 = use_rot4_kv(*cache);
-        any_rot4 |= lane_rot4;
-        all_rot4 &= lane_rot4;
-    }
-    const size_t lane_cap = all_rot4 ? static_cast<size_t>(qwen27_rot4_kv::max_lanes)
-                                     : static_cast<size_t>(qwen27_pair_sdpa::max_lanes);
-    if (lanes.empty() || lanes.size() > lane_cap ||
+    if (lanes.empty() || lanes.size() > qwen27_pair_sdpa::max_lanes ||
         rows_per_lane < 2 || rows_per_lane > 8) {
         throw std::invalid_argument("batched attention needs 1 to 4 lanes of 2 to 8 rows");
     }
@@ -654,47 +556,6 @@ inline Array full_state_rows_batch(const Weights& weights, const std::string& na
     auto [q, k_hm] = full_qk_norm_rope(
         weights, name, inputs.qg, inputs.k, positions, rotary, false);
     auto v_hm = mx::transpose(mx::reshape(inputs.v, {total_rows, kv_heads, head_dim}), {1, 0, 2});
-
-    if (any_rot4) {
-        std::array<int, qwen27_rot4_kv::max_lanes> pasts{};
-        std::array<const qwen27_rot4_kv::Cache*, qwen27_rot4_kv::max_lanes> rot_caches{};
-        for (int n = 0; n < width; ++n) {
-            auto& cache = *lanes[n];
-            const int first = n * rows_per_lane, end = first + rows_per_lane;
-            pasts[n] = cache.length;
-            auto k_lane = mx::slice(k_hm, {0, first, 0}, {kv_heads, end, head_dim});
-            auto v_lane = mx::slice(v_hm, {0, first, 0}, {kv_heads, end, head_dim});
-            if (use_rot4_kv(cache)) {
-                ensure_rot4(cache);
-                qwen27_rot4_kv::append_kv(*cache.rot4, k_lane, v_lane, pasts[n], cache.max_capacity);
-                rot_caches[n] = &*cache.rot4;
-            } else {
-                bool grew = false;
-                bool retired_slab = false;
-                std::vector<Array> release_slabs;
-                append_kv(cache.keys, k_lane, pasts[n], cache.max_capacity,
-                          &grew, &release_slabs, &retired_slab);
-                append_kv(cache.values, v_lane, pasts[n], cache.max_capacity,
-                          &grew, &release_slabs, &retired_slab);
-                attention_detail::retire_grown_kv_slabs(release_slabs, grew, retired_slab,
-                                                        cache.keys, cache.values);
-            }
-        }
-        if (all_rot4 && precision::current().has(precision::k_qwen27_rot4_kv)) {
-            return qwen27_rot4_kv::attend_gated_nax_batch(
-                q, inputs.qg, {rot_caches.data(), lanes.size()}, {pasts.data(), lanes.size()},
-                rows_per_lane);
-        }
-        std::vector<Array> out;
-        out.reserve(width);
-        for (int n = 0; n < width; ++n) {
-            const int first = n * rows_per_lane, end = first + rows_per_lane;
-            out.push_back(full_state_rows_attend(
-                mx::slice(q, {first, 0, 0}, {end, query_heads, head_dim}),
-                inputs.lane(n, rows_per_lane).qg, *lanes[n], pasts[n]));
-        }
-        return mx::concatenate(std::move(out), 0);
-    }
 
     std::array<int, qwen27_pair_sdpa::max_lanes> pasts{};
     std::array<const Array*, qwen27_pair_sdpa::max_lanes> ks{}, vs{};
@@ -1422,60 +1283,12 @@ inline Array batch_attention(const Weights& weights, const std::string& prefix, 
     const auto name = prefix + ".self_attn";
     const auto projected = full_inputs(weights, name, input, exact_lanes);
     const int width = static_cast<int>(lanes.size());
-    bool any_rot4 = false;
-    bool all_rot4 = width >= 1 && width <= qwen27_rot4_kv::max_lanes;
-    for (int i = 0; i < width; ++i) {
-        const bool lane_rot4 = use_rot4_kv(*lanes[i].cache);
-        any_rot4 |= lane_rot4;
-        all_rot4 &= lane_rot4;
-    }
-    if (all_rot4) {
-        std::array<int32_t, qwen27_rot4_kv::max_lanes * 3> pos_buf{};
-        for (int i = 0; i < width; ++i) {
-            pos_buf[3 * i] = lanes[i].position;
-            pos_buf[3 * i + 1] = lanes[i].position;
-            pos_buf[3 * i + 2] = lanes[i].position;
-        }
-        const Array positions(pos_buf.data(), {width, 3}, mx::int32);
-        auto [q, k_hm] = full_qk_norm_rope(
-            weights, name, projected.qg, projected.k, positions, rotary, false);
-        auto v_hm = mx::transpose(mx::reshape(projected.v, {width, kv_heads, head_dim}), {1, 0, 2});
-
-        std::array<int, qwen27_rot4_kv::max_lanes> pasts{};
-        std::array<const qwen27_rot4_kv::Cache*, qwen27_rot4_kv::max_lanes> rot_caches{};
-        for (int n = 0; n < width; ++n) {
-            auto& cache = *lanes[n].cache;
-            pasts[n] = cache.length;
-            ensure_rot4(cache);
-            qwen27_rot4_kv::append_kv(
-                *cache.rot4,
-                mx::slice(k_hm, {0, n, 0}, {kv_heads, n + 1, head_dim}),
-                mx::slice(v_hm, {0, n, 0}, {kv_heads, n + 1, head_dim}),
-                pasts[n], cache.max_capacity);
-            cache.length = pasts[n] + 1;
-            rot_caches[n] = &*cache.rot4;
-        }
-        ++shared_attention_layers[1];
-        if (precision::current().has(precision::k_qwen27_rot4_kv)) {
-            auto fused = qwen27_rot4_kv::attend_gated_nax_batch(
-                q, projected.qg, {rot_caches.data(), lanes.size()},
-                {pasts.data(), lanes.size()}, 1);
-            return weights.linear(fused, name + ".o_proj", exact_lanes);
-        }
-        for (int n = 0; n < width; ++n) {
-            auto q_lane = mx::slice(q, {n, 0, 0}, {n + 1, query_heads, head_dim});
-            auto qg_lane = mx::slice(projected.qg, {n, 0}, {n + 1, 2 * query_width});
-            states.push_back(qwen27_rot4_kv::attend_gated_replay_exact(
-                q_lane, qg_lane, *rot_caches[n], pasts[n]));
-        }
-        return weights.linear(mx::concatenate(std::move(states), 0), name + ".o_proj", exact_lanes);
-    }
-    const bool use_nax_sdpa = !any_rot4 && width >= 1 && width <= qwen27_pair_sdpa::max_lanes &&
+    const bool use_nax_sdpa = width >= 1 && width <= qwen27_pair_sdpa::max_lanes &&
         precision::current().phase == precision::Phase::decode &&
         precision::current().has(precision::c_verify_nax_sdpa) &&
         qwen27_pair_sdpa::nax_available() &&
         projected.qg.dtype() == mx::bfloat16;
-    const bool gate_lanes_ok = !any_rot4 && width >= 2 && width <= qwen27_pair_sdpa::max_lanes &&
+    const bool gate_lanes_ok = width >= 2 && width <= qwen27_pair_sdpa::max_lanes &&
         projected.qg.dtype() == mx::bfloat16 && full_gate_lanes_available();
     if (use_nax_sdpa || gate_lanes_ok) {
         std::array<int32_t, qwen27_pair_sdpa::max_lanes * 3> pos_buf{};
@@ -1654,14 +1467,7 @@ inline Array prefill_attention(const Weights& weights, const std::string& prefix
         }
     } else {
         const auto projected = full_inputs(weights, name, input);
-        bool any_rot4 = false;
-        for (const auto& lane : lanes) {
-            if (use_rot4_kv(*lane.cache)) {
-                any_rot4 = true;
-                break;
-            }
-        }
-        bool can_batch_full = !any_rot4 && lanes.size() >= 2 && lanes.size() <= qwen27_pair_sdpa::max_lanes &&
+        bool can_batch_full = lanes.size() >= 2 && lanes.size() <= qwen27_pair_sdpa::max_lanes &&
             projected.qg.dtype() == mx::bfloat16 && full_gate_lanes_available();
         int total_rows = 0;
         if (can_batch_full) {

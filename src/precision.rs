@@ -120,7 +120,7 @@ impl fmt::Display for ImagePrecision {
 ///
 /// Bit ranges:
 /// - `0..8`, `20..24`, `25..27` C class, compute precision (may act in prefill and decode).
-/// - `8..12`  K class, cache representations and quantized prefill paths.
+/// - `8..12`  K class, cache shadows (decode only).
 /// - `12..20` W class, hot weight overlays (decode only).
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(transparent)]
@@ -139,8 +139,6 @@ impl Plan {
     pub const C_DS41_PREFILL: Self = Self(1 << 22);
 
     // K class.
-    /// Rotated symmetric 4-bit KV cache with BF16 sink prefix for Qwen3.8-27B on NAX GPUs.
-    pub const K_QWEN27_ROT4_KV: Self = Self(1 << 8);
     /// Full DeepSeek-V4.1 Trellis INT8 G128 NAX prefill (routed gate, up, down, and dense FFN).
     pub const K_DS41_PREFILL_INT8: Self = Self(1 << 10);
     pub const DS41_PREFILL_NAX: Self = Self(
@@ -173,11 +171,10 @@ impl Plan {
     );
 
     /// Every knob this build defines, with its stable receipt name.
-    pub const KNOWN: [(Self, &'static str); 8] = [
+    pub const KNOWN: [(Self, &'static str); 7] = [
         (Self::C_BAILING_PREFILL, "C_BAILING_PREFILL"),
         (Self::C_ERNIE55_PREFILL, "C_ERNIE55_PREFILL"),
         (Self::C_QWEN_DFLASH_QMM, "C_QWEN_DFLASH_QMM"),
-        (Self::K_QWEN27_ROT4_KV, "K_QWEN27_ROT4_KV"),
         (Self::C_VERIFY_NAX_QMV, "C_VERIFY_NAX_QMV"),
         (Self::C_VERIFY_NAX_SDPA, "C_VERIFY_NAX_SDPA"),
         (Self::C_DS41_PREFILL, "C_DS41_PREFILL"),
@@ -192,20 +189,11 @@ impl Plan {
         self.0 == 0
     }
 
-    /// True when prefill produces a state or logits distinct from `Plan::EXACT`.
-    pub const fn prefill_differs(self) -> bool {
-        !self.for_prefill().is_exact()
-    }
-
     pub const fn allows_mtp(self, kind: ModelKind) -> bool {
         let decode = self.for_decode();
         match kind {
             ModelKind::Qwen27 => decode
-                .without(
-                    Self::C_VERIFY_NAX_QMV
-                        .union(Self::C_VERIFY_NAX_SDPA)
-                        .union(Self::K_QWEN27_ROT4_KV),
-                )
+                .without(Self::C_VERIFY_NAX_QMV.union(Self::C_VERIFY_NAX_SDPA))
                 .is_exact(),
             ModelKind::Qwen4Moe35B | ModelKind::FlashNext => {
                 decode.without(Self::C_VERIFY_NAX_QMV).is_exact()
@@ -216,15 +204,13 @@ impl Plan {
         }
     }
 
-    /// DFlash2 accepts exact verification, Qwen27 NAX, QMM, and rotated KV candidates, Inkling2 NAX SDPA, and Flash-Next/Qwen4 NAX QMV.
+    /// DFlash2 accepts exact verification, Qwen27 NAX and QMM candidates, Inkling2 NAX SDPA, and Flash-Next/Qwen4 NAX QMV.
     pub fn allows_dflash2(self, kind: ModelKind) -> bool {
-        let qwen27_plan = self.without(Self::K_QWEN27_ROT4_KV);
         self.is_exact()
             || (kind == ModelKind::Qwen27
                 && matches!(
-                    qwen27_plan,
-                    Self::EXACT
-                        | Self::C_QWEN_DFLASH_QMM
+                    self,
+                    Self::C_QWEN_DFLASH_QMM
                         | Self::C_VERIFY_NAX_SDPA
                         | Self::C_VERIFY_NAX_QMV
                         | Self::DFLASH2_NAX_VERIFY
@@ -286,15 +272,6 @@ impl Plan {
             self
         } else {
             self.without(Self::DS41_PREFILL_NAX)
-        }
-    }
-
-    /// Strip rotated 4-bit KV when the model is not Qwen3.8-27B or the device lacks Metal 4 NAX.
-    pub const fn admit_qwen27_rot4_kv(self, model: ModelKind, has_nax: bool) -> Self {
-        if matches!(model, ModelKind::Qwen27) && has_nax {
-            self
-        } else {
-            self.without(Self::K_QWEN27_ROT4_KV)
         }
     }
 
@@ -544,13 +521,13 @@ pub fn admit_dflash2_nax_with_explicit(
         return Err("DFlash2 NAX projection requires greedy unconstrained lanes within supported width without margin capture".into());
     }
     if special {
-        return Ok(plan.without(Plan::DFLASH2_NAX_VERIFY).for_sampled_decode());
+        return Ok(Plan::EXACT);
     }
     if plan.contains(Plan::C_VERIFY_NAX_SDPA) && !has_sdpa() {
         if explicit_qmv && qmv {
             return Err("Stacked DFlash2 verification requires NAX SDPA".into());
         }
-        return Ok(plan.without(Plan::DFLASH2_NAX_VERIFY));
+        return Ok(Plan::EXACT);
     }
     if qmv && (!qmv_width_ok || observe_margins || !has_dflash_qmv()) {
         if explicit_qmv {
@@ -942,7 +919,7 @@ mod tests {
     fn exact_is_zero_and_every_knob_is_orthogonal() {
         assert_eq!(Plan::EXACT.bits(), 0);
         assert!(Plan::EXACT.is_exact());
-        assert_eq!(Plan::KNOWN.len(), 8);
+        assert_eq!(Plan::KNOWN.len(), 7);
         let mut seen = 0u32;
         for (bit, name) in Plan::KNOWN {
             assert_eq!(bit.bits().count_ones(), 1, "{name}");
@@ -1286,12 +1263,7 @@ mod tests {
         let kinds = [Qwen27, FlashNext, Qwen4Moe35B, Glm53, DeepSeek41, Bailing, Inkling2, Ernie55, NemoChonk, Moss];
         for (bit, name) in Plan::KNOWN {
             let classes = [Plan::PREFILL_ONLY, Plan::DECODE_ONLY];
-            let expected_classes = usize::from(bit != Plan::K_QWEN27_ROT4_KV);
-            assert_eq!(
-                classes.iter().filter(|class| class.contains(bit)).count(),
-                expected_classes,
-                "{name}"
-            );
+            assert_eq!(classes.iter().filter(|class| class.contains(bit)).count(), 1, "{name}");
             let prefill_only = Plan::PREFILL_ONLY.contains(bit);
             assert!(prefill_only || !name.ends_with("_PREFILL"), "{name}");
             assert_eq!(bit.for_decode(), if prefill_only { Plan::EXACT } else { bit }, "{name}");
@@ -1538,76 +1510,13 @@ mod tests {
                         "0x1", "0x2", "0x4", "0x8", "0x10", "0x800", "0xC00", "0x1000", "0x2000", "0x4000"] {
             assert!(parse_candidate_plan_override(Some(retired)).is_err(), "{retired}");
         }
-        assert_eq!(
-            parse_candidate_plan_override(Some("0x100")),
-            Ok(Some(Plan::K_QWEN27_ROT4_KV))
-        );
-        assert_eq!(
-            parse_candidate_plan_override(Some("K_QWEN27_ROT4_KV")),
-            Ok(Some(Plan::K_QWEN27_ROT4_KV))
-        );
-        assert!(parse_candidate_plan_override(Some("0x200")).is_err());
+        assert!(parse_candidate_plan_override(Some("0x100")).is_err());
         assert!(parse_candidate_plan_override(Some("abc")).is_err());
         assert!(parse_candidate_plan_override(Some("0x40000000")).is_err());
         // Non-env resolve paths remain compatible when no override is set.
         assert_eq!(
             try_resolve(PrecisionMode::Exact, ModelKind::Qwen27, 8192, 4),
             Ok(Plan::EXACT)
-        );
-    }
-
-    #[test]
-    fn qwen27_rot4_kv_plan_spans_prefill_and_decode_without_certification() {
-        use ModelKind::*;
-        let plan = Plan::K_QWEN27_ROT4_KV;
-        assert_eq!(plan.bits(), 0x100);
-        assert!(Plan::K_MASK.contains(plan));
-        assert!(!Plan::DECODE_ONLY.contains(plan));
-        assert!(!Plan::PREFILL_ONLY.contains(plan));
-        assert!(!Plan::GREEDY_DECODE_ONLY.contains(plan));
-        assert_eq!(plan.validate(), Ok(plan));
-        assert_eq!(plan.names(), ["K_QWEN27_ROT4_KV"]);
-        assert_eq!(plan.for_prefill(), plan);
-        assert_eq!(plan.for_decode(), plan);
-        assert_eq!(plan.for_sampled_decode(), plan);
-        assert!(plan.prefill_differs());
-        assert!(!Plan::EXACT.prefill_differs());
-        assert!(!Plan::C_VERIFY_NAX_SDPA.prefill_differs());
-        assert_eq!(plan.admit_qwen27_rot4_kv(Qwen27, true), plan);
-        assert_eq!(plan.admit_qwen27_rot4_kv(Qwen27, false), Plan::EXACT);
-        assert_eq!(plan.admit_qwen27_rot4_kv(DeepSeek41, true), Plan::EXACT);
-        assert_eq!(plan.admit_qwen27_rot4_kv(FlashNext, true), Plan::EXACT);
-        assert!(plan.allows_mtp(Qwen27));
-        assert!((plan | Plan::DFLASH2_NAX_VERIFY).allows_mtp(Qwen27));
-        assert!(!plan.allows_mtp(Glm53));
-        assert!(!plan.allows_mtp(Inkling2));
-        assert!(plan.allows_dflash2(Qwen27));
-        assert!((plan | Plan::C_QWEN_DFLASH_QMM).allows_dflash2(Qwen27));
-        assert!((plan | Plan::C_VERIFY_NAX_SDPA).allows_dflash2(Qwen27));
-        assert!((plan | Plan::C_VERIFY_NAX_QMV).allows_dflash2(Qwen27));
-        assert!((plan | Plan::DFLASH2_NAX_VERIFY).allows_dflash2(Qwen27));
-        assert!(!plan.allows_dflash2(FlashNext));
-        assert!(!plan.allows_dflash2(Qwen4Moe35B));
-        assert!(!plan.allows_dflash2(Inkling2));
-        assert!(!AUTO_CERTIFIED.iter().any(|entry| entry.plan.intersects(plan)));
-        assert!(!FAST_CERTIFIED.iter().any(|entry| entry.plan.intersects(plan)));
-        assert!(!VERYFAST_CERTIFIED.iter().any(|entry| entry.plan.intersects(plan)));
-        assert_eq!(
-            resolve_with_candidate(PrecisionMode::VeryFast, Qwen27, 204_800, 4, false, Some(plan)),
-            Plan::DFLASH2_NAX_VERIFY | plan
-        );
-        assert_eq!(
-            resolve_with_candidate(PrecisionMode::Exact, Qwen27, 204_800, 4, false, Some(plan)),
-            Plan::EXACT
-        );
-        let stacked = Plan::DFLASH2_NAX_VERIFY | plan;
-        assert_eq!(
-            admit_dflash2_nax_with_explicit(stacked, Plan::EXACT, (1, true, false), || true, || true),
-            Ok(plan)
-        );
-        assert_eq!(
-            admit_dflash2_nax_with_explicit(stacked, Plan::EXACT, (1, false, false), || true, || false),
-            Ok(plan)
         );
     }
 }

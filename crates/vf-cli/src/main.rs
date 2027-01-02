@@ -386,21 +386,15 @@ impl Decoder {
             return Ok(token);
         }
         if self.dflash2 && session.dflash2_active()
-            && (remaining >= 2
-                || session
-                    .decode_plan_for_width(1)
-                    .intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV)))
+            && (remaining >= 2 || session.decode_plan_for_width(1).intersects(Plan::DFLASH2_NAX_VERIFY))
         {
             let previous_verify_steps = session.dflash2_verify_steps();
             let qmv_before = session.plan().contains(Plan::C_VERIFY_NAX_QMV)
                 .then(|| session.dflash2_qmv_calls());
             let result = session.dflash2_verify_step(last, remaining, &self.sampling);
             let step = match result {
-                Err(err)
-                    if session
-                        .decode_plan_for_width(1)
-                        .intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV))
-                        && err.is_dflash2_nonfinite() =>
+                Err(err) if session.decode_plan_for_width(1).intersects(Plan::DFLASH2_NAX_VERIFY)
+                    && err.is_dflash2_nonfinite() =>
                 {
                     session.set_plan(Plan::EXACT)?;
                     session.dflash2_verify_step(last, remaining, &self.sampling)?
@@ -3128,12 +3122,6 @@ fn normalize_prompt_plan(
     has_dflash_qmv: impl FnOnce() -> bool,
     has_sdpa: impl FnOnce() -> bool,
 ) -> Result<Plan, String> {
-    let mut has_sdpa = Some(has_sdpa);
-    let mut sdpa_val = None;
-    let mut check_sdpa = || *sdpa_val.get_or_insert_with(|| has_sdpa.take().expect("once")());
-    if plan.contains(Plan::K_QWEN27_ROT4_KV) {
-        plan = plan.admit_qwen27_rot4_kv(kind, check_sdpa());
-    }
     if !has_dflash2 {
         plan = plan.without(Plan::C_QWEN_DFLASH_QMM);
         if sampling_active {
@@ -3143,7 +3131,7 @@ fn normalize_prompt_plan(
         return Err(format!("--draft-model does not support precision plan {plan:?} for {kind:?}"));
     } else {
         return precision::admit_dflash2_nax_with_explicit(plan, explicit_bits, (1, sampling_active, false),
-            has_dflash_qmv, check_sdpa);
+            has_dflash_qmv, has_sdpa);
     }
     Ok(plan)
 }
@@ -3165,12 +3153,6 @@ fn prompt_plan_strips_sampled_decode_and_gates_mtp_by_model() {
     let normalize = |plan, kind, draft, sampled| normalize_prompt_plan(plan, kind, draft, sampled, plan, || true, || true);
     assert_eq!(normalize(sdpa, Qwen27, false, true), Ok(Plan::EXACT));
     assert_eq!(normalize(combined, Qwen27, false, true), Ok(Plan::EXACT));
-    assert_eq!(normalize(Plan::K_QWEN27_ROT4_KV, FlashNext, true, false), Ok(Plan::EXACT));
-    assert_eq!(normalize(Plan::K_QWEN27_ROT4_KV, Qwen27, true, false), Ok(Plan::K_QWEN27_ROT4_KV));
-    assert_eq!(
-        normalize_prompt_plan(Plan::K_QWEN27_ROT4_KV, Qwen27, true, false, Plan::K_QWEN27_ROT4_KV, || true, || false),
-        Ok(Plan::EXACT)
-    );
     assert_eq!(normalize(sdpa, Qwen27, false, false), Ok(sdpa));
     assert_eq!(normalize(Plan::C_QWEN_DFLASH_QMM, Qwen27, false, false), Ok(Plan::EXACT));
     assert_eq!(normalize(Plan::C_QWEN_DFLASH_QMM, Qwen27, true, false), Ok(Plan::C_QWEN_DFLASH_QMM));

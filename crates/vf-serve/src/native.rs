@@ -465,7 +465,6 @@ pub struct NativeText {
     vocab_size: usize,
     lane_base_bytes: u64,
     lane_bytes_per_token: u64,
-    custom_lane_bytes_per_token: bool,
     lane_growth_peak_per_token: u64,
     qsa_paged_lane_memory: Option<load_policy::QsaPagedLaneMemory>,
     deepseek41_lane_memory: Option<load_policy::DeepSeek41LaneMemory>,
@@ -802,8 +801,7 @@ fn select_lane_plan(
             1,
             true,
         )
-        .map_err(crate::text_api::invalid)?
-        .admit_qwen27_rot4_kv(kind, has_nax_sdpa);
+        .map_err(crate::text_api::invalid)?;
         let explicit_bits = if mode == PrecisionMode::Exact {
             Plan::EXACT
         } else {
@@ -829,14 +827,12 @@ fn select_lane_plan(
             return Err(crate::text_api::invalid(format!(
                 "external DFlash2 does not support precision plan {plan:?} for {kind:?}"
             )));
-        } else if plan.contains(Plan::C_VERIFY_NAX_SDPA) && !has_nax_sdpa {
-            plan = plan.without(Plan::C_VERIFY_NAX_SDPA);
+        } else if plan == Plan::C_VERIFY_NAX_SDPA && !has_nax_sdpa {
+            plan = Plan::EXACT;
         }
         return Ok((plan, false, true));
     }
-    let plan = request_lane_plan(kind, mode, budget, width, greedy)?
-        .admit_qwen27_rot4_kv(kind, has_nax_sdpa);
-    let sampled_mtp = sampled_mtp && plan.for_decode().is_exact();
+    let plan = request_lane_plan(kind, mode, budget, width, greedy)?;
     let mtp = !dflash2_loaded
         && !matches!(
             kind,
@@ -846,27 +842,6 @@ fn select_lane_plan(
         )
         && text_engine::session_mtp(kind, mtp_loaded, plan, greedy || sampled_mtp);
     Ok((plan, mtp, false))
-}
-
-/// Apply the rotated 4-bit KV per-token memory rate when a Qwen27 lane admits `K_QWEN27_ROT4_KV`.
-fn adjust_qwen27_rot4_budget(
-    mut budget: LaneBudget,
-    kind: precision::ModelKind,
-    plan: Plan,
-    mtp: bool,
-    custom_per_token: bool,
-) -> LaneBudget {
-    if !custom_per_token
-        && kind == precision::ModelKind::Qwen27
-        && plan.contains(Plan::K_QWEN27_ROT4_KV)
-    {
-        budget.base = budget
-            .base
-            .saturating_add(128 * (65_536 - vesperforge::text::QWEN27_ROT4_KV_BYTES_PER_TOKEN));
-        budget.per_token = vesperforge::text::qwen27_kv_bytes_per_token_for_plan(mtp, plan);
-        budget.growth_peak_per_token = budget.growth_peak_per_token.min(budget.per_token);
-    }
-    budget
 }
 
 /// Bind a QSA live-paged lane budget and execution policy when all 6 gating conditions hold.
@@ -1541,7 +1516,6 @@ impl NativeText {
             vocab_size,
             lane_base_bytes,
             lane_bytes_per_token,
-            custom_lane_bytes_per_token: config.lane_bytes_per_token.is_some(),
             lane_growth_peak_per_token,
             qsa_paged_lane_memory,
             deepseek41_lane_memory,
@@ -2813,13 +2787,6 @@ impl TextEngineBackend for NativeText {
             has_media,
             dflash2_caps,
         )?;
-        prepared.budget = adjust_qwen27_rot4_budget(
-            prepared.budget,
-            layout.kind(),
-            plan,
-            mtp,
-            self.custom_lane_bytes_per_token,
-        );
         prepared.lane.open.plan = plan;
         prepared.lane.open.mtp = mtp;
         prepared.lane.open.dflash2 = dflash2;
@@ -3067,13 +3034,6 @@ impl NativeText {
                     has_media,
                     dflash2_caps,
                 )?;
-                budget = adjust_qwen27_rot4_budget(
-                    budget,
-                    layout.kind(),
-                    plan,
-                    mtp,
-                    self.custom_lane_bytes_per_token,
-                );
                 // A changed checkpoint is an error here, never a snapshot miss. Verify weights
                 // before opening any temporary cache scope.
                 streaming.verify().map_err(|error| weights_changed(&error))?;
@@ -14651,66 +14611,5 @@ mod multimodal_tests {
         };
         assert_eq!(stage.model_id, "moss-plan");
         assert_eq!(arbiter.active_slot_count(), baseline_slots);
-    }
-
-    #[test]
-    fn qwen27_rot4_kv_budget_uses_rotated_rate_without_changing_default_plans() {
-        let base = LaneBudget {
-            base: 128 << 20,
-            per_token: 65_536,
-            step_tokens: 4096,
-            max_tokens: 204_800,
-            growth_peak_per_token: 4096,
-            deepseek41: None,
-            qsa_paged: None,
-        };
-        let rot4_plain = adjust_qwen27_rot4_budget(
-            base,
-            precision::ModelKind::Qwen27,
-            Plan::K_QWEN27_ROT4_KV,
-            false,
-            false,
-        );
-        assert_eq!(rot4_plain.base, (128 << 20) + 6_258_688);
-        assert_eq!(rot4_plain.per_token, 16_640);
-        assert_eq!(rot4_plain.growth_peak_per_token, 4096);
-
-        let rot4_mtp = adjust_qwen27_rot4_budget(
-            base,
-            precision::ModelKind::Qwen27,
-            Plan::K_QWEN27_ROT4_KV,
-            true,
-            false,
-        );
-        assert_eq!(rot4_mtp.base, (128 << 20) + 6_258_688);
-        assert_eq!(rot4_mtp.per_token, 20_736);
-
-        let exact = adjust_qwen27_rot4_budget(
-            base,
-            precision::ModelKind::Qwen27,
-            Plan::EXACT,
-            false,
-            false,
-        );
-        assert_eq!(exact.base, 128 << 20);
-        assert_eq!(exact.per_token, 65_536);
-
-        let custom = adjust_qwen27_rot4_budget(
-            base,
-            precision::ModelKind::Qwen27,
-            Plan::K_QWEN27_ROT4_KV,
-            false,
-            true,
-        );
-        assert_eq!(custom.per_token, 65_536);
-
-        let other_model = adjust_qwen27_rot4_budget(
-            base,
-            precision::ModelKind::Glm53,
-            Plan::K_QWEN27_ROT4_KV,
-            false,
-            false,
-        );
-        assert_eq!(other_model.per_token, 65_536);
     }
 }

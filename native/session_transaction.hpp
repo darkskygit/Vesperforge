@@ -140,69 +140,20 @@ inline void restore(PleCache& cache, const PleMark& mark) {
 struct DenseMark {
     AttentionMark delta;
     AppendOnly kv;
-    bool rot4 = false;
-    std::array<uintptr_t, 6> rot4_ids{};
 };
 
 inline DenseMark capture(const qwen35::Cache& cache) {
-    DenseMark mark{capture(cache.delta),
-                   {cache.length, cache.keys.has_value() || cache.rot4.has_value()},
-                   cache.rot4.has_value(),
-                   {}};
-    if (cache.rot4) {
-        const auto& r = *cache.rot4;
-        mark.rot4_ids = {
-            buffer_identity(r.sink_keys), buffer_identity(r.sink_values),
-            buffer_identity(r.k_packed), buffer_identity(r.k_scale),
-            buffer_identity(r.v_packed), buffer_identity(r.v_scale),
-        };
-    }
-    return mark;
+    return {capture(cache.delta), {cache.length, cache.keys.has_value()}};
 }
 
 inline void restore(qwen35::Cache& cache, const DenseMark& mark) {
     require(cache.length >= mark.kv.length, "Qwen27 rollback past the current K/V length");
     const auto keys = buffer_identity(cache.keys);
     const auto values = buffer_identity(cache.values);
-    std::array<uintptr_t, 6> rot4_before{};
-    if (cache.rot4) {
-        const auto& r = *cache.rot4;
-        rot4_before = {
-            buffer_identity(r.sink_keys), buffer_identity(r.sink_values),
-            buffer_identity(r.k_packed), buffer_identity(r.k_scale),
-            buffer_identity(r.v_packed), buffer_identity(r.v_scale),
-        };
-    }
-    if (mark.rot4) {
-        require(cache.rot4.has_value(), "Qwen27 rot4 K/V buffer vanished after savepoint");
-        const auto& r = *cache.rot4;
-        const int old_sink = std::min(mark.kv.length, qwen27_rot4_kv::kSinkTokens);
-        const int old_rot = std::max(0, mark.kv.length - qwen27_rot4_kv::kSinkTokens);
-        if (old_sink > 0) {
-            require(r.sink_keys && r.sink_values &&
-                    r.sink_keys->shape(1) >= old_sink && r.sink_values->shape(1) >= old_sink,
-                    "Qwen27 rot4 sink buffer shrank after savepoint");
-        }
-        if (old_rot > 0) {
-            require(r.k_packed && r.k_scale && r.v_packed && r.v_scale &&
-                    r.k_packed->shape(1) >= old_rot && r.k_scale->shape(1) >= old_rot &&
-                    r.v_packed->shape(1) >= old_rot && r.v_scale->shape(1) >= old_rot,
-                    "Qwen27 rot4 slab shrank after savepoint");
-        }
-    }
     restore(cache.delta, mark.delta);
     cache.length = mark.kv.length;
     require(buffer_identity(cache.keys) == keys && buffer_identity(cache.values) == values,
             "Qwen27 rollback replaced an append-only K/V buffer");
-    if (cache.rot4) {
-        const auto& r = *cache.rot4;
-        const std::array<uintptr_t, 6> rot4_after{
-            buffer_identity(r.sink_keys), buffer_identity(r.sink_values),
-            buffer_identity(r.k_packed), buffer_identity(r.k_scale),
-            buffer_identity(r.v_packed), buffer_identity(r.v_scale),
-        };
-        require(rot4_after == rot4_before, "Qwen27 rollback replaced a rot4 K/V buffer");
-    }
 }
 
 struct GlmMark {

@@ -22,7 +22,6 @@ CATALOG = {
         "C_BAILING_PREFILL": 0x20,
         "C_ERNIE55_PREFILL": 0x40,
         "C_QWEN_DFLASH_QMM": 0x80,
-        "K_QWEN27_ROT4_KV": 0x100,
         "C_VERIFY_NAX_QMV": C_VERIFY_NAX_QMV,
         "C_VERIFY_NAX_SDPA": C_VERIFY_NAX_SDPA,
         "C_DS41_PREFILL": C_DS41_PREFILL,
@@ -1509,52 +1508,6 @@ class TierAndLedgerTest(unittest.TestCase):
                     "--records", str(recs_path),
                 ])
             self.assertEqual(err.exception.code, 2)
-
-    def test_rot4_kv_exempts_bf16_sdpa_counts_in_summarize_and_verdict(self):
-        base_width = {
-            "id": "w0",
-            "op": "width",
-            "steps": 16,
-            "widths": [1, 2],
-            "seeds_equal": True,
-            "first_divergence_by_width": {"1": [None], "2": [None, None]},
-            "distinct_divergence_by_width": {"1": [None], "2": [None, None]},
-            "bit_exact_self_consistent": True,
-            "token_trajectory_match": True,
-            "nax_verify_calls_by_width": {"1": 16, "2": 16},
-            "nax_verify_sdpa_calls_by_width": {"1": 0, "2": 0},
-        }
-        for plan_bits in (0x100, 0x20_0100, 0x30_0100):
-            records = [
-                {"id": "r0", "op": "rollback", "steps": 16, "bit_mismatches": 0},
-                teacher([0.0] * 64),
-                {"id": "f0", "op": "fr256", "has_recurrent_state": False, "steps": [stats()] * 256, "states": []},
-                dict(base_width),
-            ]
-            summary = summarize(records, plan=plan_bits)
-            checks, passed = verdict(
-                "veryfast",
-                summary,
-                plan=plan_bits,
-                objective_report=self._sample_veryfast_objective(),
-            )
-            by_name = {c["name"]: c for c in checks}
-            self.assertTrue(passed, (hex(plan_bits), checks))
-            self.assertNotIn("width_nax_sdpa_exercised", by_name)
-            if plan_bits == 0x30_0100:
-                self.assertIn("width_nax_verify_exercised", by_name)
-                self.assertTrue(by_name["width_nax_verify_exercised"]["pass"])
-                zero_qmv = dict(base_width, nax_verify_calls_by_width={"1": 0, "2": 0})
-                fail_summary = summarize(records[:-1] + [zero_qmv], plan=plan_bits)
-                fail_checks, fail_passed = verdict(
-                    "veryfast",
-                    fail_summary,
-                    plan=plan_bits,
-                    objective_report=self._sample_veryfast_objective(),
-                )
-                fail_by_name = {c["name"]: c for c in fail_checks}
-                self.assertFalse(fail_passed)
-                self.assertFalse(fail_by_name["width_nax_verify_exercised"]["pass"])
 
 
 if __name__ == "__main__":

@@ -326,9 +326,7 @@ impl Gate {
     }
 
     fn with_stacked_dflash_block<T>(&self, verify: impl FnOnce() -> Result<T>) -> Result<T> {
-        let prior = (self.dflash_qmv()
-            && self.plan.contains(Plan::C_VERIFY_NAX_SDPA)
-            && !self.plan.contains(Plan::K_QWEN27_ROT4_KV))
+        let prior = (self.dflash_qmv() && self.plan.contains(Plan::C_VERIFY_NAX_SDPA))
             .then(|| nax_verify_sdpa_calls_by_width()[MTP_VERIFY_ROWS]);
         let result = verify()?;
         if prior.is_some_and(|before| nax_verify_sdpa_calls_by_width()[MTP_VERIFY_ROWS] <= before) {
@@ -347,11 +345,6 @@ impl Gate {
         } else {
             TextModel::load(&self.model_path)?
         };
-        if self.plan.contains(Plan::K_QWEN27_ROT4_KV)
-            && (loaded.kind() != ModelKind::Qwen27 || !loaded.has_nax_sdpa())
-        {
-            return Err("K_QWEN27_ROT4_KV probes require Qwen27 on a NAX GPU".into());
-        }
         if let Some((manifest, quant, target)) = &self.draft {
             if self.plan.contains(Plan::C_VERIFY_NAX_SDPA) && !loaded.has_nax_sdpa() {
                 return Err("DFlash2 NAX SDPA probes require a NAX GPU".into());
@@ -499,7 +492,7 @@ impl Gate {
     }
 
     fn prefill_differs(&self) -> bool {
-        self.plan.prefill_differs()
+        !self.plan.for_prefill().is_exact()
     }
 
     fn teacher(&self, id: &str, prompt: &[u32], targets: &[u32]) -> Result<Value> {
@@ -1628,9 +1621,6 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
     if plan.contains(Plan::C_QWEN_DFLASH_QMM) && draft_path.is_none() {
         return Err("the DFlash2 QMM plan requires --draft-model".into());
     }
-    if draft_path.is_some() && plan.contains(Plan::K_QWEN27_ROT4_KV) {
-        return Err("K_QWEN27_ROT4_KV probes cannot run with --draft-model".into());
-    }
     let (draft_kind, draft) = if let Some(path) = draft_path {
         let (kind, target) = TextModel::probe_dflash2_target(&model)?;
         if !dflash_plan_supported(kind, plan) {
@@ -1687,9 +1677,7 @@ fn run_with_io(args: impl IntoIterator<Item = String>, input: impl BufRead, mut 
                 let op = probe.op_name();
                 gate.verify_steps.set(0);
                 let started = Instant::now();
-                let dflash_sdpa_before = (gate.draft.is_some()
-                    && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA)
-                    && !gate.plan.contains(Plan::K_QWEN27_ROT4_KV))
+                let dflash_sdpa_before = (gate.draft.is_some() && gate.plan.contains(Plan::C_VERIFY_NAX_SDPA))
                     .then(nax_verify_sdpa_calls_by_width);
                 let dflash_qmv_before = gate.dflash_qmv().then(Gate::total_dflash_qmv_calls);
                 let log_progress = !matches!(probe, Probe::Encode { teacher_steps: 0, .. });
@@ -1846,18 +1834,6 @@ mod tests {
     fn dflash_qmm_requires_draft_before_model_load() {
         let error = run(["--model", "missing-checkpoint", "--plan", "0x80"].map(String::from)).unwrap_err();
         assert_eq!(error.to_string(), "the DFlash2 QMM plan requires --draft-model");
-    }
-
-    #[test]
-    fn qwen27_rot4_kv_rejects_draft_model_before_model_load() {
-        for plan in ["0x100", "K_QWEN27_ROT4_KV", "0x300100"] {
-            let error = run([
-                "--model", "missing-checkpoint",
-                "--draft-model", "missing-draft",
-                "--plan", plan,
-            ].map(String::from)).unwrap_err();
-            assert_eq!(error.to_string(), "K_QWEN27_ROT4_KV probes cannot run with --draft-model");
-        }
     }
 
     #[test]
