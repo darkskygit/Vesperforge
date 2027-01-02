@@ -1773,6 +1773,7 @@ impl NativeText {
                 .chain(self.metal_cap_bytes)
                 .min()
         };
+        let planned_wired = clamp_auto_wired_target(planned_wired, wired_limit, pre_load_limits);
         let arbiter = vesperforge::governor::WiredLimitArbiter::global();
         let slot = arbiter
             .acquire_slot(vesperforge::governor::WiredDemand {
@@ -2015,6 +2016,7 @@ impl NativeText {
             vision_cold_bytes: self.vision_cold_bytes,
             vision_resident_bytes: Arc::clone(&self.vision_resident_bytes),
             wired_target: actual_wired,
+            auto_wired_ceiling: auto_wired_working_set_ceiling(wired_limit, pre_load_limits),
             cache_limit,
             extra_peak_bytes: self.deepseek41_step_surplus_bytes,
         }))
@@ -3758,7 +3760,29 @@ struct ArbiterDevice<D: Device = OwnedDevice> {
     vision_cold_bytes: u64,
     vision_resident_bytes: Arc<AtomicU64>,
     wired_target: Option<u64>,
+    auto_wired_ceiling: Option<u64>,
     cache_limit: Option<u64>,
+}
+
+fn auto_wired_working_set_ceiling(
+    explicit_wired_limit: Option<u64>,
+    limits: Option<[u64; 4]>,
+) -> Option<u64> {
+    if explicit_wired_limit.is_some() {
+        return None;
+    }
+    limits.map(|values| values[0]).filter(|&recommended| recommended > 0)
+}
+
+fn clamp_auto_wired_target(
+    planned_wired: Option<u64>,
+    explicit_wired_limit: Option<u64>,
+    limits: Option<[u64; 4]>,
+) -> Option<u64> {
+    match (planned_wired, auto_wired_working_set_ceiling(explicit_wired_limit, limits)) {
+        (Some(target), Some(recommended)) => Some(target.min(recommended)),
+        (planned, _) => planned,
+    }
 }
 
 impl<D: Device> ArbiterDevice<D> {
@@ -3777,7 +3801,10 @@ impl<D: Device> ArbiterDevice<D> {
             slot,
             vesperforge::governor::WiredDemand {
                 resident_wired_bytes: resident.saturating_add(self.extra_resident_bytes).saturating_add(vision),
-                target_wired_bytes: self.wired_target.map(|target| target.saturating_add(vision)),
+                target_wired_bytes: self.wired_target.map(|target| {
+                    let total = target.saturating_add(vision);
+                    self.auto_wired_ceiling.map_or(total, |cap| total.min(cap))
+                }),
                 cache_limit_bytes: self.cache_limit,
             },
         )
@@ -12078,6 +12105,7 @@ mod multimodal_tests {
             vision_cold_bytes: 0,
             vision_resident_bytes: Arc::default(),
             wired_target: None,
+            auto_wired_ceiling: None,
             cache_limit: None,
         };
         let global = vesperforge::governor::WiredLimitArbiter::global();
@@ -12821,5 +12849,23 @@ mod multimodal_tests {
 
         store.release_scope(&scope_id);
         assert!(!store.contains_tip(&scope_id, &plan.tip.0));
+    }
+
+    #[test]
+    fn clamp_auto_wired_target_respects_working_set_and_explicit_override() {
+        let gib = 1u64 << 30;
+        let working_set_64g = 55_662_788_608_u64;
+        let limits = |recommended| Some([recommended, 48 * gib, 1, 0]);
+        let cases = [
+            (Some(52 * gib), None, limits(working_set_64g), Some(working_set_64g)),
+            (Some(52 * gib), None, limits(0), Some(52 * gib)),
+            (Some(52 * gib), None, None, Some(52 * gib)),
+            (Some(52 * gib), None, limits(60 * gib), Some(52 * gib)),
+            (Some(58 * gib), Some(58 * gib), limits(working_set_64g), Some(58 * gib)),
+            (None, None, limits(working_set_64g), None),
+        ];
+        for (planned, explicit, hw_limits, expected) in cases {
+            assert_eq!(clamp_auto_wired_target(planned, explicit, hw_limits), expected);
+        }
     }
 }

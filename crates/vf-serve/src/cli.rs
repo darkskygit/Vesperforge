@@ -279,6 +279,26 @@ fn should_auto_preload(spec: &crate::registry::ModelSpec, budget: &DualGateBudge
     wired <= budget.metal_cap_bytes && peak <= budget.policy_cap_bytes
 }
 
+fn resolve_dual_gate_budget(
+    host_total_bytes: u64,
+    config: &Config,
+    recommended_max_working_set: u64,
+) -> DualGateBudget {
+    let mut budget = DualGateBudget::for_host_memory(host_total_bytes);
+    budget.max_active_lanes = config.max_active_lanes;
+    match config.metal_cap_bytes {
+        Some(bytes) => budget.metal_cap_bytes = bytes,
+        None => budget.clamp_metal_cap(recommended_max_working_set),
+    }
+    if let Some(bytes) = config.policy_cap_bytes {
+        budget.policy_cap_bytes = bytes;
+    }
+    if let Some(bytes) = config.os_reserve_bytes {
+        budget.os_reserve_bytes = bytes;
+    }
+    budget
+}
+
 /// Run the server command with the arguments following `vesperforge serve`.
 ///
 /// Serving owns a Tokio runtime and blocks the calling thread until shutdown.
@@ -323,17 +343,13 @@ async fn serve(opts: Options) -> StartupResult<()> {
         .transpose()?;
     config.validate(token.as_deref()).map_err(fault)?;
 
-    let mut budget = DualGateBudget::for_host_memory(host_total_bytes()?);
-    budget.max_active_lanes = config.max_active_lanes;
-    if let Some(bytes) = config.metal_cap_bytes {
-        budget.metal_cap_bytes = bytes;
-    }
-    if let Some(bytes) = config.policy_cap_bytes {
-        budget.policy_cap_bytes = bytes;
-    }
-    if let Some(bytes) = config.os_reserve_bytes {
-        budget.os_reserve_bytes = bytes;
-    }
+    let recommended_max_working_set =
+        vesperforge::bench_memory::wired_limits().map_or(0, |limits| limits[0]);
+    let budget = resolve_dual_gate_budget(
+        host_total_bytes()?,
+        &config,
+        recommended_max_working_set,
+    );
 
     let mut registry = ModelRegistry::from_config(&config).map_err(fault)?;
 
@@ -391,8 +407,7 @@ async fn serve(opts: Options) -> StartupResult<()> {
     }
     registry.validate_static_budgets(&budget).map_err(fault)?;
 
-    let native_working_set_bytes =
-        Some(vesperforge::bench_memory::wired_limits().map_or(0, |limits| limits[0]));
+    let native_working_set_bytes = Some(recommended_max_working_set);
     let native_images = if !image_models.is_empty() || !upscale_models.is_empty() {
         let mut images = NativeImages::from_catalog(
             BTreeMap::new(),
@@ -720,5 +735,32 @@ mod tests {
         assert_eq!(entry.draft_model, Some(home.join("models/dflash2")));
         assert_eq!(config.database, home.join("state/serve.sqlite"));
         assert_eq!(config.context_store_dir, Some(home.join("cache/context")));
+    }
+
+    #[test]
+    fn resolve_dual_gate_budget_clamps_default_metal_cap_and_preserves_explicit_override() {
+        let gib = 1u64 << 30;
+        let working_set_64g = 55_662_788_608_u64;
+        let cases = [
+            (64 * gib, None, working_set_64g, working_set_64g, 56 * gib, 8 * gib),
+            (64 * gib, None, 0, 52 * gib, 56 * gib, 8 * gib),
+            (64 * gib, None, 60 * gib, 52 * gib, 56 * gib, 8 * gib),
+            (256 * gib, None, 240 * gib, 236 * gib, 240 * gib, 16 * gib),
+            (64 * gib, Some(58 * gib), working_set_64g, 58 * gib, 56 * gib, 8 * gib),
+            (64 * gib, Some(40 * gib), working_set_64g, 40 * gib, 56 * gib, 8 * gib),
+        ];
+        for (host, explicit_metal_cap, recommended, expected_metal, expected_policy, expected_reserve) in cases {
+            let config = Config {
+                metal_cap_bytes: explicit_metal_cap,
+                ..Config::default()
+            };
+            let budget = resolve_dual_gate_budget(host, &config, recommended);
+            assert_eq!(budget.metal_cap_bytes, expected_metal);
+            assert_eq!(budget.policy_cap_bytes, expected_policy);
+            assert_eq!(budget.os_reserve_bytes, expected_reserve);
+            if explicit_metal_cap.is_none() && recommended > 0 {
+                assert!(budget.metal_cap_bytes <= recommended);
+            }
+        }
     }
 }

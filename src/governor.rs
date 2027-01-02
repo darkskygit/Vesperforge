@@ -55,6 +55,13 @@ impl DualGateBudget {
         }
     }
 
+    /// Clamp the Metal wired cap to the device working set limit when reported.
+    pub fn clamp_metal_cap(&mut self, recommended_max_working_set: u64) {
+        if recommended_max_working_set > 0 {
+            self.metal_cap_bytes = self.metal_cap_bytes.min(recommended_max_working_set);
+        }
+    }
+
     /// Evaluate both device wired headroom and host physical-footprint / OS headroom.
     pub fn check_admission(
         &self,
@@ -1125,6 +1132,27 @@ mod tests {
             assert!(budget.policy_cap_bytes >= prev_policy, "non-monotonic policy_cap at host={host}");
             prev_metal = budget.metal_cap_bytes;
             prev_policy = budget.policy_cap_bytes;
+        }
+    }
+
+    #[test]
+    fn dual_gate_budget_clamps_metal_cap_to_device_working_set() {
+        let gib = 1_u64 << 30;
+        let working_set_64g = 55_662_788_608_u64;
+        let cases = [
+            (64 * gib, working_set_64g, working_set_64g),
+            (64 * gib, 0, 52 * gib),
+            (64 * gib, 60 * gib, 52 * gib),
+            (256 * gib, 240 * gib, 236 * gib),
+        ];
+        for (host, recommended, expected_metal_cap) in cases {
+            let base = DualGateBudget::for_host_memory(host);
+            let mut clamped = base;
+            clamped.clamp_metal_cap(recommended);
+            assert_eq!(clamped.metal_cap_bytes, expected_metal_cap);
+            assert_eq!(clamped.policy_cap_bytes, base.policy_cap_bytes);
+            assert_eq!(clamped.os_reserve_bytes, base.os_reserve_bytes);
+            assert!(clamped.metal_cap_bytes <= clamped.policy_cap_bytes);
         }
     }
 }
