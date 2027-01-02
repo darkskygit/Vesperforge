@@ -2184,21 +2184,37 @@ async fn run_tool(
                         }
                     }
                 }
-                let copies = request.members().iter().map(|member| async {
-                    if !member.copy {
-                        return None;
+                let copy_count = request.members().iter().filter(|m| m.copy).count();
+                if copy_count == 0 {
+                    request.members().iter().map(|_| None).collect()
+                } else {
+                    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(*cancel.borrow()));
+                    let (flag_w, mut rx) = (cancel_flag.clone(), cancel.clone());
+                    let watcher = tokio::spawn(async move {
+                        let _ = rx.wait_for(|v| *v).await;
+                        flag_w.store(true, std::sync::atomic::Ordering::Relaxed);
+                    });
+                    let batch = kernel
+                        .prepare_member_copies(start.session_id, call_node, copy_count, Some(cancel_flag))
+                        .await;
+                    watcher.abort();
+                    let mut preps = match batch {
+                        Ok(list) => list.into_iter().map(Ok).collect::<Vec<_>>(),
+                        Err(err) => {
+                            let msg = err.to_string();
+                            (0..copy_count).map(|_| Err(msg.clone())).collect()
+                        }
                     }
-                    match kernel
-                        .prepare_member_copy(start.session_id, call_node)
-                        .await
-                    {
-                        Ok(team::CopyPrep::Skip) => None,
-                        Ok(team::CopyPrep::Prepared(copy)) => Some(Ok(copy)),
-                        Ok(team::CopyPrep::Failed(message)) => Some(Err(message)),
-                        Err(err) => Some(Err(err.to_string())),
-                    }
-                });
-                futures_util::future::join_all(copies).await
+                    .into_iter();
+                    request.members().iter().map(|member| {
+                        if !member.copy { return None; }
+                        match preps.next()? {
+                            Ok(team::CopyPrep::Skip) => None,
+                            Ok(team::CopyPrep::Prepared(copy)) => Some(Ok(copy)),
+                            Ok(team::CopyPrep::Failed(message)) | Err(message) => Some(Err(message)),
+                        }
+                    }).collect()
+                }
             }
             _ => Vec::new(),
         };

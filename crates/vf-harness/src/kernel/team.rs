@@ -103,13 +103,18 @@ pub(in crate::kernel) enum CopyPrep {
 }
 
 impl SessionKernel {
-    /// Prepares a member copy before `start_member_in_tx` when `lead` leads a team and `call_node`
-    /// has not already started a member.
-    pub(in crate::kernel) async fn prepare_member_copy(
+    /// Prepares `count` member copies in one batch before `start_members_in_tx` when `lead` leads
+    /// a team and `call_node` has not already started a member.
+    pub(in crate::kernel) async fn prepare_member_copies(
         &self,
         lead: i64,
         call_node: i64,
-    ) -> Result<CopyPrep, KernelError> {
+        count: usize,
+        cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<Vec<CopyPrep>, KernelError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
         let shared: Option<String> = self.with_db(|conn| {
             if !leads(conn, lead)? {
                 return Ok(None);
@@ -140,12 +145,20 @@ impl SessionKernel {
             Ok(Some(workspace))
         })?;
         let Some(shared) = shared else {
-            return Ok(CopyPrep::Skip);
+            return Ok((0..count).map(|_| CopyPrep::Skip).collect());
         };
-        let uid = uuid::Uuid::now_v7().to_string();
-        match self.prepare_copy(&uid, Path::new(&shared)).await {
-            Ok(root) => Ok(CopyPrep::Prepared(PreparedCopy { uid, root })),
-            Err(err) => Ok(CopyPrep::Failed(err.to_string())),
+        match self
+            .prepare_copies_batch_cancellable(Path::new(&shared), count, cancel)
+            .await
+        {
+            Ok(copies) => Ok(copies
+                .into_iter()
+                .map(|(uid, root)| CopyPrep::Prepared(PreparedCopy { uid, root }))
+                .collect()),
+            Err(err) => {
+                let msg = err.to_string();
+                Ok((0..count).map(|_| CopyPrep::Failed(msg.clone())).collect())
+            }
         }
     }
 }

@@ -12877,3 +12877,47 @@ fn a_waiting_sandbox_denial_reaches_the_pulse_and_a_hidden_page_but_no_shortcut(
     app.dispatch_ui_event(UiEvent::Visibility { hidden: true });
     assert_eq!(app.away_mark(), Some(AwayMark::Waiting));
 }
+
+#[test]
+fn member_is_running_not_masked_by_stale_wait_for_and_picked_up_clears_wait() {
+    let mut team = team::TeamState::new(serde_json::from_value(json!({
+        "team": 9,
+        "lead": "lead",
+        "last_seq": 1,
+        "members": [
+            {
+                "session": "lead",
+                "name": "Lead",
+                "lead": true,
+                "status": "active",
+                "run": {"id": 2, "epoch": 1, "status": "running"}
+            },
+            {
+                "session": "w1",
+                "name": "arch-analyst",
+                "status": "active"
+            }
+        ],
+        "wait_for": [
+            {"member": "lead", "kind": "inbox", "target": "w1", "request_id": 27}
+        ]
+    }))
+    .unwrap());
+
+    assert!(team.member_is_running(&team.snapshot.members[0]));
+    assert_eq!(team.running_count(), 1);
+
+    // When the run is idle or parked, wait_for still puts the member in non-running state.
+    team.snapshot.members[0].run = None;
+    assert!(!team.member_is_running(&team.snapshot.members[0]));
+
+    // A picked_up event immediately clears wait_for for that member.
+    let picked: vf_harness_proto::team::TeamEvent = serde_json::from_value(json!({
+        "seq": 2,
+        "kind": "picked_up",
+        "subject": {"member": "lead", "message": 28, "status": "picked_up"}
+    }))
+    .unwrap();
+    team.apply_event(picked);
+    assert!(team.snapshot.wait_for.is_empty());
+}

@@ -766,7 +766,6 @@ impl TeamState {
         !self.snapshot.archived
             && member.status != "exited"
             && member.run.as_ref().is_some_and(|run| matches!(run.status.as_str(), "running" | "stopping"))
-            && !self.snapshot.wait_for.iter().any(|wait| wait.member == member.session)
             && !self.snapshot.main.iter().any(|entry| {
                 matches!(entry, TeamMainEntry::Post(post) if self.can_answer(post)
                     && post.from.as_deref() == Some(member.session.as_str()))
@@ -926,6 +925,11 @@ impl TeamState {
             .find(|member| Some(member.session.as_str()) == uid)
         {
             match event.kind.as_str() {
+                "picked_up" => {
+                    self.snapshot
+                        .wait_for
+                        .retain(|wait| wait.member != member.session);
+                }
                 "stopping" => {
                     if let Some(run) = member.run.as_mut() {
                         run.status = "stopping".to_owned();

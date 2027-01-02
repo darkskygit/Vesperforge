@@ -1453,14 +1453,13 @@ pub(in crate::kernel) fn adopted_in_tx(
             post.message,
             json!({ "seq": seq, "message": post.message, "status": "picked_up", "node": id }),
         )?);
-        // A reply ends the wait for the post it answers.
-        if let Some(reply_to) = post.reply_to {
-            tx.execute(
-                "UPDATE member SET wait_for = NULL
-                 WHERE session_id = ?1 AND json_extract(wait_for, '$.request_id') = ?2",
-                params![session, reply_to],
-            )?;
-        }
+    }
+    // Adopting any incoming post wakes the member into an active turn, so any prior wait ends.
+    if !posts.is_empty() {
+        tx.execute(
+            "UPDATE member SET wait_for = NULL WHERE session_id = ?1 AND wait_for IS NOT NULL",
+            [session],
+        )?;
     }
     Ok(())
 }

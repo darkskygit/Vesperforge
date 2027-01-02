@@ -10,12 +10,16 @@
 //! only below `COPY_LIMIT`. A record in `dir` names what was made, and removal touches only that:
 //! it never prunes other worktrees of the repository.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use vf_harness_proto::workspace::{
     ApplyPatchResult, GitDiffHunk, GitDiffLine, GitDiffView, GitFileDiff, GitFileStatus,
     GitLineKind, IsolationKind, WorktreeInfo,
@@ -476,53 +480,44 @@ pub(in crate::kernel) fn join_inside(root: &Path, rel: &str) -> Option<PathBuf> 
 /// Makes an isolated workspace of `source` in `dir`, which must not exist, and returns its
 /// record. On failure it removes what it made.
 pub(in crate::kernel) fn isolate(source: &Path, dir: &Path) -> Result<Record, KernelError> {
-    let parent = dir
-        .parent()
-        .ok_or_else(|| KernelError::Invalid("an isolated workspace needs a parent".into()))?;
+    let parent = dir.parent().ok_or_else(|| KernelError::Invalid("an isolated workspace needs a parent".into()))?;
     let source = &source.canonicalize()?;
     fs::create_dir_all(parent)?;
-    let name = dir
-        .file_name()
-        .ok_or_else(|| KernelError::Invalid("an isolated workspace needs a name".into()))?;
-    let parent = parent.canonicalize()?;
-    let dir = &parent.join(name);
-    if let Some(repo) = repo_of(source)
-        && let Some(head) = commit(&repo.top, "HEAD")
-    {
-        fs::create_dir(dir)?;
-        let made = worktree(source, dir, &repo, &head);
-        if made.is_err() {
-            let _ = remove(dir);
-        }
+    let name = dir.file_name().ok_or_else(|| KernelError::Invalid("an isolated workspace needs a name".into()))?;
+    let dir = parent.canonicalize()?.join(name);
+    if let Some(seed) = prepare_clean_seed(source, dir.parent().unwrap())? {
+        let made = (|| -> Result<Record, KernelError> {
+            let template = sample_and_prepare_template(seed, &dir)?;
+            if let Some(first) = template.first_record.clone() {
+                materialize_batch_members(&template, &[], None)?;
+                return Ok(first);
+            }
+            Ok(materialize_batch_members(&template, std::slice::from_ref(&dir), None)?.remove(0))
+        })();
+        if made.is_err() { let _ = remove(&dir); }
         return made;
     }
+    isolate_plain_copy(source, source, &dir)
+}
+
+pub(in crate::kernel) fn isolate_plain_copy(source: &Path, from: &Path, dir: &Path) -> Result<Record, KernelError> {
+    let parent = dir.parent().ok_or_else(|| KernelError::Invalid("an isolated workspace needs a parent".into()))?;
+    let name = dir.file_name().ok_or_else(|| KernelError::Invalid("an isolated workspace needs a name".into()))?;
     let staging = parent.join(format!(".{}.partial", name.to_string_lossy()));
-    if staging.exists() {
-        fs::remove_dir_all(&staging)?;
-    }
+    if staging.exists() { fs::remove_dir_all(&staging)?; }
     let made = (|| -> Result<Record, KernelError> {
         fs::create_dir(&staging)?;
-        copy_workspace(source, &staging.join("base"))?;
+        copy_workspace(from, &staging.join("base"))?;
         copy_workspace(&staging.join("base"), &staging.join("root"))?;
         let record = Record {
-            kind: IsolationKind::Copy,
-            source: source.to_owned(),
-            root: dir.join("root"),
-            worktree: None,
-            admin: None,
-            base: None,
-            label: None,
+            kind: IsolationKind::Copy, source: source.to_owned(), root: dir.join("root"),
+            worktree: None, admin: None, base: None, label: None,
         };
-        fs::write(
-            staging.join(RECORD),
-            serde_json::to_vec(&record).map_err(io_json)?,
-        )?;
+        write_record(&staging, &record)?;
         fs::rename(&staging, dir)?;
         Ok(record)
     })();
-    if made.is_err() {
-        let _ = fs::remove_dir_all(&staging);
-    }
+    if made.is_err() { let _ = fs::remove_dir_all(&staging); }
     made
 }
 
@@ -530,121 +525,278 @@ fn io_json(err: serde_json::Error) -> KernelError {
     KernelError::Io(std::io::Error::other(err))
 }
 
-fn worktree(source: &Path, dir: &Path, repo: &Repo, head: &str) -> Result<Record, KernelError> {
-    let tree = dir.join("root");
-    let mut record = Record {
-        kind: IsolationKind::Worktree,
-        source: source.to_owned(),
-        root: if repo.prefix.is_empty() {
-            tree.clone()
-        } else {
-            tree.join(repo.prefix.trim_end_matches('/'))
-        },
-        worktree: Some(tree.clone()),
-        admin: None,
-        base: None,
-        label: Some(branch_of(&repo.top)),
-    };
-    let write = |record: &Record| -> Result<(), KernelError> {
-        Ok(fs::write(
-            dir.join(RECORD),
-            serde_json::to_vec(record).map_err(io_json)?,
-        )?)
-    };
-    run(
-        git(&repo.top)
-            .args(["worktree", "add", "--quiet", "--detach"])
-            .arg(&tree)
-            .arg(head),
-        "worktree add",
-        None,
-    )?;
-    let admin = run(
-        git(&tree).args(["rev-parse", "--path-format=absolute", "--git-dir"]),
-        "rev-parse",
-        None,
-    )?;
-    record.admin = Some(PathBuf::from(String::from_utf8_lossy(&admin).trim()));
-    write(&record)?;
+const SEEDS_DIR: &str = ".seeds";
+const SEED_KEEP_GENS: usize = 4;
+const SEED_TMP_TTL: Duration = Duration::from_secs(3600);
+const SEED_PRUNE_GRACE: Duration = Duration::from_secs(600);
 
-    // Carry what the source has on top of HEAD, so the base is the source as it is now.
-    let dirty = run(
-        git(&repo.top).args([
-            "diff",
-            "HEAD",
-            "--binary",
-            "--full-index",
-            "--no-renames",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--no-color",
-            "--ignore-submodules=all",
-        ]),
-        "diff",
-        None,
-    )?;
-    if !dirty.is_empty() {
-        run(
-            git(&tree).args(["apply", "--whitespace=nowarn"]),
-            "apply",
-            Some(&dirty),
-        )?;
-    }
-    let untracked = fields(&run(
-        git(&repo.top).args(["ls-files", "--others", "--exclude-standard", "-z"]),
-        "ls-files",
-        None,
-    )?);
-    let untracked: Vec<String> = untracked
-        .into_iter()
-        .filter(|path| !path.ends_with('/'))
-        .collect();
-    let mut bytes = 0u64;
-    for rel in &untracked {
-        if !safe_rel(rel) {
-            return Err(KernelError::Invalid(format!("unsafe untracked path {rel}")));
-        }
-        bytes += fs::symlink_metadata(repo.top.join(rel)).map_or(0, |meta| meta.len());
-    }
-    if bytes > COPY_LIMIT {
-        return Err(too_large());
-    }
-    for rel in &untracked {
-        let from = repo.top.join(rel);
-        let to = tree.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&from) else {
-            continue;
-        };
-        if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if meta.file_type().is_symlink() {
-            link(&fs::read_link(&from)?, &to)?;
-        } else if meta.is_file() {
-            fs::copy(&from, &to)?;
+/// A clean repository checkout seed stored on the same volume as member copies.
+pub(in crate::kernel) struct PreparedSeed {
+    source: PathBuf, repo_top: PathBuf, prefix: String, label: String,
+    head: String, tree: PathBuf, index: PathBuf, copies_dir: PathBuf,
+}
+
+/// Template materialized once for a batch of member copies.
+pub(in crate::kernel) struct BatchTemplate {
+    source: PathBuf, repo_top: PathBuf, prefix: String, label: String,
+    base_oid: String, template_tree: PathBuf, template_index: PathBuf,
+    pub first_record: Option<Record>,
+}
+
+fn sha256_hex16(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(16);
+    for b in &digest[..8] { let _ = write!(out, "{b:02x}"); }
+    out
+}
+
+fn checkout_fingerprint(repo_top: &Path) -> String {
+    let mut vals: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(out) = git(repo_top)
+        .args(["config", "--includes", "--get-regexp", r"^(core\.autocrlf|core\.eol|core\.symlinks)$"])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).output()
+        && out.status.success()
+    {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((k, v)) = line.split_once(' ') {
+                vals.insert(k.to_ascii_lowercase(), v.trim().to_ascii_lowercase());
+            }
         }
     }
-    let base = if dirty.is_empty() && untracked.is_empty() {
-        head.to_owned()
+    let g = |k| vals.get(k).map(String::as_str).unwrap_or("");
+    sha256_hex16(format!("a={};e={};s={}", g("core.autocrlf"), g("core.eol"), g("core.symlinks")).as_bytes())
+}
+
+fn seed_last_used(seed_dir: &Path) -> SystemTime {
+    let dir_t = fs::metadata(seed_dir).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    let mark_t = fs::metadata(seed_dir.join(".used")).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+    dir_t.max(mark_t)
+}
+
+fn cleanup_and_prune_seeds(seeds_root: &Path, repo_seeds: &Path, keep: Option<&Path>) {
+    let now = SystemTime::now();
+    for dir in [seeds_root, repo_seeds] {
+        if let Ok(entries) = fs::read_dir(dir) {
+            for e in entries.flatten() {
+                if e.file_name().to_string_lossy().starts_with(".tmp-")
+                    && e.metadata().and_then(|m| m.modified())
+                        .is_ok_and(|t| now.duration_since(t).unwrap_or_default() > SEED_TMP_TTL)
+                {
+                    let _ = remove_entry(&e.path());
+                }
+            }
+        }
+    }
+    let Some(keep) = keep else { return; };
+    let Ok(entries) = fs::read_dir(repo_seeds) else { return; };
+    let mut others: Vec<_> = entries.flatten().filter_map(|e| {
+        let p = e.path();
+        if p == keep || e.file_name().to_string_lossy().starts_with('.') { return None; }
+        Some((seed_last_used(&p), p))
+    }).collect();
+    others.sort_by(|a, b| b.0.cmp(&a.0));
+    for (used, old) in others.into_iter().skip(SEED_KEEP_GENS.saturating_sub(1)) {
+        if now.duration_since(used).unwrap_or_default() > SEED_PRUNE_GRACE {
+            let _ = fs::remove_dir_all(old);
+        }
+    }
+}
+
+fn seed_is_ready(seed_dir: &Path) -> bool { seed_dir.join("tree").is_dir() && seed_dir.join("index").is_file() }
+
+/// Ensures a clean checkout seed exists under `<copies_dir>/.seeds/<repo_common_hash>/<oid>-<fp16>`.
+pub(in crate::kernel) fn prepare_clean_seed(source: &Path, copies_dir: &Path) -> Result<Option<PreparedSeed>, KernelError> {
+    let source = source.canonicalize()?;
+    let Some(repo) = repo_of(&source) else { return Ok(None); };
+    let Some(info) = git(&repo.top)
+        .args(["rev-parse", "--path-format=absolute", "--git-common-dir", "--verify", "HEAD^{commit}"])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()) else { return Ok(None); };
+    let info_text = String::from_utf8_lossy(&info.stdout);
+    let mut lines = info_text.lines();
+    let (Some(common_str), Some(head_str)) = (lines.next(), lines.next()) else { return Ok(None); };
+    let common = PathBuf::from(common_str.trim());
+    let common = common.canonicalize().unwrap_or(common);
+    let head = head_str.trim().to_owned();
+    let (repo_hash, fp16) = (sha256_hex16(common.as_os_str().as_encoded_bytes()), checkout_fingerprint(&repo.top));
+
+    fs::create_dir_all(copies_dir)?;
+    let copies_dir = copies_dir.canonicalize()?;
+    let seeds_root = copies_dir.join(SEEDS_DIR);
+    let repo_seeds = seeds_root.join(&repo_hash);
+    cleanup_and_prune_seeds(&seeds_root, &repo_seeds, None);
+
+    let seed_dir = repo_seeds.join(format!("{head}-{fp16}"));
+    if seed_is_ready(&seed_dir) {
+        let _ = fs::write(seed_dir.join(".used"), b"");
     } else {
-        run(git(&tree).args(["add", "-A"]), "add", None)?;
-        run(
-            git(&tree).args([
-                "commit",
-                "--quiet",
-                "--no-verify",
-                "--allow-empty",
-                "-m",
-                "workspace base",
-            ]),
-            "commit",
-            None,
-        )?;
-        commit(&tree, "HEAD").ok_or_else(|| failed("commit", b"no base commit"))?
+        fs::create_dir_all(&repo_seeds)?;
+        let tmp = repo_seeds.join(format!(".tmp-{}", uuid::Uuid::now_v7()));
+        let build = (|| -> Result<(), KernelError> {
+            fs::create_dir(&tmp)?;
+            let wt = tmp.join("wt");
+            run(git(&repo.top).args(["worktree", "add", "--quiet", "--no-checkout", "--detach"]).arg(&wt).arg(&head), "worktree add", None)?;
+            let admin = admin_of(&wt).ok_or_else(|| failed("worktree add", b"missing worktree admin dir"))?;
+            let checkout = (|| -> Result<(), KernelError> {
+                run(git(&wt).args(["checkout", "-f", "-q", "HEAD"]), "checkout", None)?;
+                fs::copy(admin.join("index"), tmp.join("index"))?;
+                Ok(())
+            })();
+            if owns(&admin, &wt) { let _ = fs::remove_dir_all(&admin); }
+            let _ = fs::remove_file(wt.join(".git"));
+            checkout?;
+            fs::rename(&wt, tmp.join("tree"))?;
+            Ok(())
+        })();
+        if let Err(err) = build { let _ = fs::remove_dir_all(&tmp); return Err(err); }
+        match fs::rename(&tmp, &seed_dir) {
+            Ok(()) => cleanup_and_prune_seeds(&seeds_root, &repo_seeds, Some(&seed_dir)),
+            Err(_) if seed_is_ready(&seed_dir) => { let _ = fs::remove_dir_all(&tmp); }
+            Err(err) => { let _ = fs::remove_dir_all(&tmp); return Err(err.into()); }
+        }
+    }
+    Ok(Some(PreparedSeed {
+        source, label: branch_of(&repo.top), repo_top: repo.top, prefix: repo.prefix,
+        head, tree: seed_dir.join("tree"), index: seed_dir.join("index"), copies_dir,
+    }))
+}
+
+fn write_record(dir: &Path, record: &Record) -> Result<(), KernelError> {
+    Ok(fs::write(dir.join(RECORD), serde_json::to_vec(record).map_err(io_json)?)?)
+}
+
+fn register_worktree(
+    source: &Path, repo_top: &Path, prefix: &str, label: &str,
+    dir: &Path, oid: &str, base: Option<String>,
+) -> Result<(Record, PathBuf, PathBuf), KernelError> {
+    fs::create_dir(dir)?;
+    let dir = dir.canonicalize()?;
+    let tree = dir.join("root");
+    let root = if prefix.is_empty() { tree.clone() } else { tree.join(prefix.trim_end_matches('/')) };
+    let mut record = Record {
+        kind: IsolationKind::Worktree, source: source.to_owned(), root,
+        worktree: Some(tree.clone()), admin: None, base, label: Some(label.to_owned()),
     };
-    record.base = Some(base);
-    write(&record)?;
-    Ok(record)
+    run(git(repo_top).args(["worktree", "add", "--quiet", "--no-checkout", "--detach"]).arg(&tree).arg(oid), "worktree add", None)?;
+    let admin = admin_of(&tree).ok_or_else(|| failed("worktree add", b"missing worktree gitdir"))?;
+    record.admin = Some(admin.clone());
+    write_record(&dir, &record)?;
+    Ok((record, tree, admin))
+}
+
+/// Samples dirty state once under the caller's writer lease and builds a shared template.
+pub(in crate::kernel) fn sample_and_prepare_template(mut seed: PreparedSeed, first_dir: &Path) -> Result<BatchTemplate, KernelError> {
+    if let Some(cur) = commit(&seed.repo_top, "HEAD") && cur != seed.head
+        && let Some(refreshed) = prepare_clean_seed(&seed.source, &seed.copies_dir)?
+    {
+        seed = refreshed;
+    }
+    let status = fields(&run(git(&seed.repo_top).args([
+        "diff", "HEAD", "--name-status", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+    ]), "diff", None)?);
+    let (mut deleted, mut overlay) = (Vec::new(), Vec::new());
+    for pair in status.chunks(2) {
+        let [code, rel] = pair else { continue };
+        if !safe_rel(rel) { return Err(KernelError::Invalid(format!("unsafe changed path {rel}"))); }
+        if code.as_bytes().first() == Some(&b'D') { deleted.push(rel.clone()); } else { overlay.push(rel.clone()); }
+    }
+    let untracked: Vec<String> = fields(&run(git(&seed.repo_top).args(["ls-files", "--others", "--exclude-standard", "-z"]), "ls-files", None)?)
+        .into_iter().filter(|p| !p.ends_with('/')).collect();
+    let mut untracked_bytes = 0u64;
+    for rel in &untracked {
+        if !safe_rel(rel) { return Err(KernelError::Invalid(format!("unsafe untracked path {rel}"))); }
+        untracked_bytes += fs::symlink_metadata(seed.repo_top.join(rel)).map_or(0, |m| m.len());
+    }
+    if untracked_bytes > COPY_LIMIT { return Err(too_large()); }
+    if deleted.is_empty() && overlay.is_empty() && untracked.is_empty() {
+        return Ok(BatchTemplate {
+            source: seed.source, repo_top: seed.repo_top, prefix: seed.prefix, label: seed.label,
+            base_oid: seed.head, template_tree: seed.tree, template_index: seed.index, first_record: None,
+        });
+    }
+    let (mut record, tree, admin) = register_worktree(&seed.source, &seed.repo_top, &seed.prefix, &seed.label, first_dir, &seed.head, None)?;
+    clone_tree_into(&seed.tree, &tree, true)?;
+    let index_dst = admin.join("index");
+    let _ = remove_entry(&index_dst);
+    clone_file_or_copy(&seed.index, &index_dst)?;
+    for rel in &deleted { let _ = remove_entry(&tree.join(rel)); }
+    for rel in overlay.iter().chain(&untracked) {
+        let (src, dst) = (seed.repo_top.join(rel), tree.join(rel));
+        let Ok(meta) = fs::symlink_metadata(&src) else { continue; };
+        if meta.is_dir() { continue; }
+        if fs::symlink_metadata(&dst).is_ok() { remove_entry(&dst)?; }
+        if let Some(parent) = dst.parent() { fs::create_dir_all(parent)?; }
+        if meta.file_type().is_symlink() { link(&fs::read_link(&src)?, &dst)?; }
+        else if meta.is_file() { clone_file_or_copy(&src, &dst)?; }
+    }
+    let mut pathspec = Vec::new();
+    for rel in deleted.iter().chain(&overlay).chain(&untracked) { pathspec.extend_from_slice(rel.as_bytes()); pathspec.push(0); }
+    run(git(&tree).args(["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"]), "add", Some(&pathspec))?;
+    let tree_oid = String::from_utf8_lossy(&run(git(&tree).args(["write-tree"]), "write-tree", None)?).trim().to_owned();
+    let base_oid = String::from_utf8_lossy(&run(git(&tree).args(["commit-tree", &tree_oid, "-p", &seed.head, "-m", "workspace base"]), "commit-tree", None)?).trim().to_owned();
+    run(git(&tree).args(["update-ref", "--no-deref", "HEAD", &base_oid]), "update-ref", None)?;
+    record.base = Some(base_oid.clone());
+    write_record(first_dir, &record)?;
+    Ok(BatchTemplate {
+        source: seed.source, repo_top: seed.repo_top, prefix: seed.prefix, label: seed.label,
+        base_oid, template_tree: tree, template_index: admin.join("index"), first_record: Some(record),
+    })
+}
+
+/// Registers `--no-checkout` worktrees for `dirs` and materializes them in parallel by cloning
+/// `template`. Also refreshes the dirty template member's index in parallel when present.
+pub(in crate::kernel) fn materialize_batch_members(
+    template: &BatchTemplate,
+    dirs: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Record>, KernelError> {
+    if dirs.is_empty() && template.first_record.is_none() { return Ok(Vec::new()); }
+    let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+    let mut registered = Vec::with_capacity(dirs.len());
+    let res: Result<Vec<Record>, KernelError> = (|| {
+        for dir in dirs {
+            if is_cancelled() { return Err(KernelError::Invalid("copy cancelled".into())); }
+            let entry = register_worktree(
+                &template.source, &template.repo_top, &template.prefix, &template.label,
+                dir, &template.base_oid, Some(template.base_oid.clone()),
+            )?;
+            let idx_dst = entry.2.join("index");
+            let _ = remove_entry(&idx_dst);
+            clone_file_or_copy(&template.template_index, &idx_dst)?;
+            registered.push(entry);
+        }
+        std::thread::scope(|scope| {
+            let mut handles: Vec<_> = registered.iter().map(|(_, tree, _)| {
+                let tpl_tree = template.template_tree.as_path();
+                scope.spawn(move || -> Result<(), KernelError> {
+                    if is_cancelled() { return Err(KernelError::Invalid("copy cancelled".into())); }
+                    clone_tree_into(tpl_tree, tree, true)?;
+                    if is_cancelled() { return Err(KernelError::Invalid("copy cancelled".into())); }
+                    run(git(tree).args(["update-index", "-q", "--refresh"]), "update-index", None)?;
+                    Ok(())
+                })
+            }).collect();
+            if template.first_record.is_some() {
+                let m1_tree = template.template_tree.as_path();
+                handles.push(scope.spawn(move || -> Result<(), KernelError> {
+                    if is_cancelled() { return Err(KernelError::Invalid("copy cancelled".into())); }
+                    run(git(m1_tree).args(["update-index", "-q", "--refresh"]), "update-index", None)?;
+                    Ok(())
+                }));
+            }
+            let mut first_err = None;
+            for h in handles {
+                let r = h.join().map_err(|_| KernelError::Invalid("copy worker panicked".into())).and_then(|r| r);
+                if let Err(err) = r && first_err.is_none() { first_err = Some(err); }
+            }
+            first_err.map_or(Ok(()), Err)
+        })?;
+        Ok(registered.into_iter().map(|(rec, _, _)| rec).collect())
+    })();
+    if res.is_err() {
+        for dir in dirs { let _ = remove(dir); }
+    }
+    res
 }
 
 /// The short name of the branch `dir` has checked out, or `worktree` when its HEAD is detached.
@@ -746,39 +898,127 @@ fn owns(admin: &Path, tree: &Path) -> bool {
 /// Copies a directory outside Git: a clone where the file system clones, otherwise a copy that
 /// refuses a tree over `COPY_LIMIT` before it writes anything.
 fn copy_workspace(from: &Path, to: &Path) -> Result<(), KernelError> {
-    if clone_dir(from, to)? {
-        return Ok(());
-    }
-    if tree_bytes(from, COPY_LIMIT)? > COPY_LIMIT {
-        return Err(too_large());
-    }
+    if clone_dir(from, to)? { return Ok(()); }
+    if tree_bytes(from, COPY_LIMIT)? > COPY_LIMIT { return Err(too_large()); }
     copy_tree(from, to)
 }
 
 #[cfg(target_os = "macos")]
-fn clone_dir(from: &Path, to: &Path) -> Result<bool, KernelError> {
+const CLONE_NOFOLLOW: libc::c_uint = 0x0001;
+#[cfg(target_os = "linux")]
+const FICLONE: libc::c_ulong = 0x4004_9409;
+
+#[cfg(target_os = "macos")]
+fn clone_path_raw(from: &Path, to: &Path) -> Result<bool, KernelError> {
     use std::os::unix::ffi::OsStrExt as _;
-    let from = std::ffi::CString::new(from.as_os_str().as_bytes())
-        .map_err(|_| KernelError::Invalid("a path holds a NUL byte".into()))?;
-    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes())
-        .map_err(|_| KernelError::Invalid("a path holds a NUL byte".into()))?;
+    let from = std::ffi::CString::new(from.as_os_str().as_bytes()).map_err(|_| KernelError::Invalid("a path holds a NUL byte".into()))?;
+    let to_c = std::ffi::CString::new(to.as_os_str().as_bytes()).map_err(|_| KernelError::Invalid("a path holds a NUL byte".into()))?;
     // SAFETY: both arguments are NUL terminated paths that live across the call.
-    if unsafe { libc::clonefile(from.as_ptr(), to_c.as_ptr(), 0) } == 0 {
-        return Ok(true);
-    }
+    if unsafe { libc::clonefile(from.as_ptr(), to_c.as_ptr(), CLONE_NOFOLLOW) } == 0 { return Ok(true); }
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
-        Some(libc::ENOTSUP | libc::EXDEV) => {
-            let _ = fs::remove_dir_all(to);
+        Some(libc::ENOTSUP | libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::ENOTTY) => {
+            let _ = remove_entry(to);
             Ok(false)
         }
         _ => Err(err.into()),
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-fn clone_dir(_: &Path, _: &Path) -> Result<bool, KernelError> {
-    Ok(false)
+#[cfg(target_os = "linux")]
+fn clone_path_raw(from: &Path, to: &Path) -> Result<bool, KernelError> {
+    use std::os::unix::{fs::PermissionsExt as _, io::AsRawFd as _};
+    let meta = fs::symlink_metadata(from)?;
+    if meta.file_type().is_symlink() { link(&fs::read_link(from)?, to)?; return Ok(true); }
+    if !meta.is_file() { return Ok(false); }
+    let src = fs::File::open(from)?;
+    let dst = fs::OpenOptions::new().write(true).create_new(true).open(to)?;
+    // SAFETY: `dst` and `src` are valid open file descriptors for the duration of `ioctl`.
+    if unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) } == 0 {
+        let mode = meta.permissions().mode() as libc::mode_t;
+        // SAFETY: `dst` is a valid open file descriptor.
+        if unsafe { libc::fchmod(dst.as_raw_fd(), mode) } != 0 {
+            let err = std::io::Error::last_os_error();
+            drop(dst); let _ = fs::remove_file(to);
+            return Err(err.into());
+        }
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    drop(dst); let _ = fs::remove_file(to);
+    match err.raw_os_error() {
+        Some(libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::ENOTTY) => Ok(false),
+        _ => Err(err.into()),
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn clone_path_raw(_: &Path, _: &Path) -> Result<bool, KernelError> { Ok(false) }
+
+fn clone_dir(from: &Path, to: &Path) -> Result<bool, KernelError> {
+    #[cfg(target_os = "macos")] { clone_path_raw(from, to) }
+    #[cfg(not(target_os = "macos"))] { let _ = (from, to); Ok(false) }
+}
+
+fn clone_file_or_copy(src: &Path, dst: &Path) -> Result<(), KernelError> {
+    if !clone_path_raw(src, dst)? { fs::copy(src, dst)?; }
+    Ok(())
+}
+
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn clone_tree_into(src: &Path, dst: &Path, skip_dot_git: bool) -> Result<(), KernelError> {
+    clone_tree_into_with(src, dst, skip_dot_git, clone_path_raw)
+}
+
+pub(in crate::kernel) fn clone_tree_into_with<F: FnMut(&Path, &Path) -> Result<bool, KernelError>>(
+    src: &Path, dst: &Path, skip_dot_git: bool, mut cloner: F,
+) -> Result<(), KernelError> {
+    let mut created_top = Vec::new();
+    let cloned = clone_dir_entries_with(src, dst, skip_dot_git, Some(&mut created_top), &mut cloner);
+    match cloned {
+        Ok(true) => Ok(()),
+        Ok(false) => { for p in created_top { let _ = remove_entry(&p); } copy_tree_entries(src, dst, skip_dot_git) }
+        Err(err) => { for p in created_top { let _ = remove_entry(&p); } Err(err) }
+    }
+}
+
+fn clone_dir_entries_with<F: FnMut(&Path, &Path) -> Result<bool, KernelError>>(
+    src: &Path, dst: &Path, skip_dot_git: bool, mut top: Option<&mut Vec<PathBuf>>, cloner: &mut F,
+) -> Result<bool, KernelError> {
+    let mut children: Vec<_> = fs::read_dir(src)?.collect::<Result<_, _>>()?;
+    children.sort_by_key(fs::DirEntry::file_name);
+    for child in children {
+        let name = child.file_name();
+        if skip_dot_git && name == ".git" { continue; }
+        let (entry_src, entry_dst) = (child.path(), dst.join(&name));
+        if let Some(list) = top.as_deref_mut() { list.push(entry_dst.clone()); }
+        #[cfg(target_os = "macos")]
+        {
+            if !cloner(&entry_src, &entry_dst)? { return Ok(false); }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let kind = child.file_type()?;
+            if kind.is_dir() {
+                fs::create_dir(&entry_dst)?;
+                if !clone_dir_entries_with(&entry_src, &entry_dst, false, None, cloner)? { return Ok(false); }
+                fs::set_permissions(&entry_dst, fs::metadata(&entry_src)?.permissions())?;
+            } else if kind.is_symlink() {
+                link(&fs::read_link(&entry_src)?, &entry_dst)?;
+            } else if kind.is_file() && !cloner(&entry_src, &entry_dst)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// The bytes of the files below `dir`, counted until they pass `stop`.
@@ -806,21 +1046,22 @@ fn tree_bytes(dir: &Path, stop: u64) -> Result<u64, KernelError> {
 /// Sockets, pipes and devices hold no content and stay behind.
 fn copy_tree(from: &Path, to: &Path) -> Result<(), KernelError> {
     fs::create_dir(to)?;
+    copy_tree_entries(from, to, false)?;
+    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
+    Ok(())
+}
+
+fn copy_tree_entries(from: &Path, to: &Path, skip_dot_git: bool) -> Result<(), KernelError> {
     let mut children: Vec<_> = fs::read_dir(from)?.collect::<Result<_, _>>()?;
     children.sort_by_key(fs::DirEntry::file_name);
     for child in children {
-        let source = child.path();
-        let target = to.join(child.file_name());
-        let kind = child.file_type()?;
-        if kind.is_dir() {
-            copy_tree(&source, &target)?;
-        } else if kind.is_file() {
-            fs::copy(&source, &target)?;
-        } else if kind.is_symlink() {
-            link(&fs::read_link(&source)?, &target)?;
-        }
+        let name = child.file_name();
+        if skip_dot_git && name == ".git" { continue; }
+        let (source, target, kind) = (child.path(), to.join(name), child.file_type()?);
+        if kind.is_dir() { copy_tree(&source, &target)?; }
+        else if kind.is_file() { fs::copy(&source, &target)?; }
+        else if kind.is_symlink() { link(&fs::read_link(&source)?, &target)?; }
     }
-    fs::set_permissions(to, fs::metadata(from)?.permissions())?;
     Ok(())
 }
 

@@ -944,3 +944,222 @@ async fn active_worktree_inside_parent_git_repo_rejects_deleted_dot_git() {
         "team_snapshot must reject parent repository fallback"
     );
 }
+
+#[tokio::test]
+async fn batch_cow_copies_preserve_dirty_state_and_isolate_diffs_and_patches() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(shared.join("sub")).unwrap();
+    std::fs::write(shared.join("notes.txt"), "one\ntwo\n").unwrap();
+    std::fs::write(shared.join("drop.txt"), "gone soon\n").unwrap();
+    std::fs::write(shared.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("notes.txt", shared.join("link.txt")).unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+
+    // Dirty tracked modify, delete, binary modify, symlink retarget, and untracked file.
+    std::fs::write(shared.join("notes.txt"), "one\nTWO\n").unwrap();
+    std::fs::remove_file(shared.join("drop.txt")).unwrap();
+    std::fs::write(shared.join("blob.bin"), [9u8, 8, 7, 6]).unwrap();
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(shared.join("link.txt")).unwrap();
+        std::os::unix::fs::symlink("blob.bin", shared.join("link.txt")).unwrap();
+    }
+    std::fs::write(shared.join("sub/untracked.txt"), "fresh\n").unwrap();
+
+    let (_open, gate) = watch::channel(false);
+    let data = dir.path().join("data");
+    let kernel = builtin::start_kernel(
+        data.clone(),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let lead = kernel.open(shared.clone(), HostInjection::default()).await.unwrap();
+    let batch = kernel.prepare_copies_batch(&shared, 4).await.unwrap();
+    assert_eq!(batch.len(), 4);
+
+    // Register members in DB so apply_team_member_patch can be exercised.
+    let mut conn = db::open(&data.join("harness.sqlite")).unwrap();
+    let lead_id = crate::kernel::tree::session(&conn, &lead.session).unwrap().id;
+    db::write_tx(&mut conn, |tx| {
+        tx.execute(
+            "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (1, ?1, 'workspace_write', '{}')",
+            [lead_id],
+        )?;
+        tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [lead_id])?;
+        for (i, (uid, root)) in batch.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO session (uid, title, workspace_root, created_ms)
+                 VALUES (?1, ?2, ?3, 1)",
+                rusqlite::params![uid, format!("w{i}"), root.to_string_lossy().as_ref()],
+            )?;
+            let sid = tx.last_insert_rowid();
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 1)", [sid])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let mut bases = Vec::new();
+    for (uid, root) in &batch {
+        assert_eq!(std::fs::read_to_string(root.join("notes.txt")).unwrap(), "one\nTWO\n");
+        assert!(!root.join("drop.txt").exists());
+        assert_eq!(std::fs::read(root.join("blob.bin")).unwrap(), [9u8, 8, 7, 6]);
+        #[cfg(unix)]
+        assert_eq!(std::fs::read_link(root.join("link.txt")).unwrap(), std::path::Path::new("blob.bin"));
+        assert_eq!(std::fs::read_to_string(root.join("sub/untracked.txt")).unwrap(), "fresh\n");
+        let diff = kernel.member_copy_diff(uid).unwrap().unwrap();
+        assert!(diff.files.is_empty(), "fresh copy must have clean diff");
+        bases.push(kernel.copy_record(uid).unwrap().unwrap().base.unwrap());
+    }
+    assert!(bases.windows(2).all(|w| w[0] == w[1]), "batch members share one base commit");
+
+    // Edit member 0 and member 1 independently; diffs must not cross-talk.
+    std::fs::write(batch[0].1.join("m0.txt"), "from m0\n").unwrap();
+    std::fs::write(batch[1].1.join("m1.txt"), "from m1\n").unwrap();
+    let d0: Vec<_> = kernel.member_copy_diff(&batch[0].0).unwrap().unwrap().files.into_iter().map(|f| f.path).collect();
+    let d1: Vec<_> = kernel.member_copy_diff(&batch[1].0).unwrap().unwrap().files.into_iter().map(|f| f.path).collect();
+    let d2 = kernel.member_copy_diff(&batch[2].0).unwrap().unwrap().files;
+    assert_eq!(d0, vec!["m0.txt"]);
+    assert_eq!(d1, vec!["m1.txt"]);
+    assert!(d2.is_empty());
+
+    let applied = kernel.apply_team_member_patch(1, &batch[0].0, false).await.unwrap();
+    assert!(applied.applied);
+    assert_eq!(std::fs::read_to_string(shared.join("m0.txt")).unwrap(), "from m0\n");
+    assert!(!shared.join("m1.txt").exists());
+}
+
+#[tokio::test]
+async fn cow_seed_neutralizes_local_filter_and_diff_drivers() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("file.txt"), "hello\n").unwrap();
+    std::fs::write(shared.join(".gitattributes"), "*.txt filter=boom diff=boom\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+    git(&shared, &["config", "filter.boom.clean", "exit 1"]);
+    git(&shared, &["config", "filter.boom.smudge", "exit 1"]);
+    git(&shared, &["config", "filter.boom.required", "true"]);
+    git(&shared, &["config", "diff.boom.command", "exit 1"]);
+
+    let (_open, gate) = watch::channel(false);
+    let kernel = builtin::start_kernel(
+        dir.path().join("data"),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let batch = kernel.prepare_copies_batch(&shared, 2).await.unwrap();
+    assert_eq!(batch.len(), 2);
+    for (_, root) in &batch {
+        assert_eq!(std::fs::read_to_string(root.join("file.txt")).unwrap(), "hello\n");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_batch_copy_leaves_zero_orphan_worktrees() {
+    let dir = tempfile::tempdir().unwrap();
+    let shared = dir.path().join("shared");
+    std::fs::create_dir_all(&shared).unwrap();
+    std::fs::write(shared.join("a.txt"), "content\n").unwrap();
+    git(&shared, &["init", "--quiet"]);
+    git(&shared, &["add", "-A"]);
+    git(&shared, &["commit", "--quiet", "-m", "init"]);
+
+    let (_open, gate) = watch::channel(false);
+    let data = dir.path().join("data");
+    let kernel = builtin::start_kernel(
+        data.clone(),
+        Arc::new(Script { open: gate }),
+        PermissionMode::Ask,
+        None,
+    )
+    .unwrap();
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    assert!(
+        kernel
+            .prepare_copies_batch_cancellable(&shared, 4, Some(cancelled))
+            .await
+            .is_err()
+    );
+    let out = std::process::Command::new("git")
+        .current_dir(&shared)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    let worktrees = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(worktrees, 1, "cancelled batch must leave zero orphan worktrees");
+
+    // Also verify mid-flight cleanup: when dirs[0] registers and dirs[1] fails or cancels,
+    // materialize_batch_members removes every registered worktree leaving zero orphans.
+    let copies_dir = data.join("team-copies");
+    let seed = crate::kernel::workspace_git::prepare_clean_seed(&shared, &copies_dir)
+        .unwrap()
+        .unwrap();
+    let m1_dir = copies_dir.join(uuid::Uuid::now_v7().to_string());
+    let tpl = crate::kernel::workspace_git::sample_and_prepare_template(seed, &m1_dir).unwrap();
+    let d0 = copies_dir.join(uuid::Uuid::now_v7().to_string());
+    let d1 = copies_dir.join(uuid::Uuid::now_v7().to_string());
+    std::fs::create_dir_all(&d1).unwrap();
+    assert!(
+        crate::kernel::workspace_git::materialize_batch_members(
+            &tpl,
+            &[d0.clone(), d1.clone()],
+            None,
+        )
+        .is_err()
+    );
+    assert!(!d0.exists(), "mid-flight failure must remove earlier registered member dir");
+    let out = std::process::Command::new("git")
+        .current_dir(&shared)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    let worktrees = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.starts_with("worktree "))
+        .count();
+    assert_eq!(worktrees, 1, "mid-flight cleanup must leave zero orphan worktrees");
+}
+
+#[test]
+fn clone_tree_fallback_on_exdev_leaves_no_residue() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (src, dst) = (tmp.path().join("src"), tmp.path().join("dst"));
+    std::fs::create_dir_all(src.join("sub")).unwrap();
+    std::fs::create_dir_all(&dst).unwrap();
+    std::fs::write(src.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(src.join("sub/b.txt"), "beta\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("a.txt", src.join("s.txt")).unwrap();
+    std::fs::write(dst.join(".git"), "gitdir: /fake/admin\n").unwrap();
+
+    let mut calls = 0usize;
+    crate::kernel::workspace_git::clone_tree_into_with(&src, &dst, true, |from, to| {
+        calls += 1;
+        if calls == 1 {
+            std::fs::copy(from, to)?;
+            return Ok(true);
+        }
+        // Simulate EXDEV/EOPNOTSUPP midway through cloning.
+        Ok(false)
+    })
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(dst.join(".git")).unwrap(), "gitdir: /fake/admin\n");
+    assert_eq!(std::fs::read_to_string(dst.join("a.txt")).unwrap(), "alpha\n");
+    assert_eq!(std::fs::read_to_string(dst.join("sub/b.txt")).unwrap(), "beta\n");
+    #[cfg(unix)]
+    assert_eq!(std::fs::read_link(dst.join("s.txt")).unwrap(), std::path::Path::new("a.txt"));
+}

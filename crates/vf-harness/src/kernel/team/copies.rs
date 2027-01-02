@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
@@ -56,26 +58,100 @@ impl SessionKernel {
         workspace_git::record(&dir)
     }
 
-    /// Copies the shared workspace for the member session `member` before it starts and returns
-    /// the root the member works in. It holds the writer lease of the shared root while it reads,
-    /// so no harness write lands halfway. It never writes to the shared root. Any failure removes
-    /// what it made and returns the error, and the member must not start: a member of a team with
-    /// copies never falls back to the shared root.
     pub async fn prepare_copy(&self, member: &str, shared: &Path) -> Result<PathBuf, KernelError> {
+        Ok(self.prepare_copies_for_members(shared, &[member.to_owned()], None).await?.remove(0).1)
+    }
+
+    /// Prepares `count` isolated workspace copies of `shared` in one batch.
+    pub async fn prepare_copies_batch(&self, shared: &Path, count: usize) -> Result<Vec<(String, PathBuf)>, KernelError> {
+        self.prepare_copies_batch_cancellable(shared, count, None).await
+    }
+
+    pub(in crate::kernel) async fn prepare_copies_batch_cancellable(
+        &self, shared: &Path, count: usize, cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<(String, PathBuf)>, KernelError> {
+        if count == 0 { return Ok(Vec::new()); }
+        let members: Vec<String> = (0..count).map(|_| uuid::Uuid::now_v7().to_string()).collect();
+        self.prepare_copies_for_members(shared, &members, cancel).await
+    }
+
+    async fn prepare_copies_for_members(
+        &self, shared: &Path, members: &[String], cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<(String, PathBuf)>, KernelError> {
         let shared = self.validate_workspace(shared)?;
-        let dir = self.copy_of(member)?;
-        if dir.exists() {
-            return Err(KernelError::Conflict(format!(
-                "member {member} already has a copy"
-            )));
+        let copies_dir = self.data_dir()?.join(COPIES);
+        let mut dirs = Vec::with_capacity(members.len());
+        for member in members {
+            let dir = self.copy_of(member)?;
+            if dir.exists() { return Err(KernelError::Conflict(format!("member {member} already has a copy"))); }
+            dirs.push(dir);
         }
+        let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed));
+        if is_cancelled() { return Err(KernelError::Invalid("copy cancelled".into())); }
+
+        let (s, c) = (shared.clone(), copies_dir.clone());
+        let seed = tokio::task::spawn_blocking(move || workspace_git::prepare_clean_seed(&s, &c))
+            .await.map_err(|err| KernelError::Invalid(format!("seed task failed: {err}")))??;
+
+        if let Some(seed) = seed {
+            if is_cancelled() { return Err(KernelError::Invalid("copy cancelled".into())); }
+            let lease = self.writer_lease(&shared).await?;
+            let first_dir = dirs[0].clone();
+            let template = tokio::task::spawn_blocking(move || {
+                let res = workspace_git::sample_and_prepare_template(seed, &first_dir);
+                if res.is_err() { let _ = workspace_git::remove(&first_dir); }
+                res
+            }).await.map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))?;
+            drop(lease);
+            let template = template?;
+            let had_first = template.first_record.is_some();
+            let remaining = if had_first { dirs[1..].to_vec() } else { dirs.clone() };
+            let cancel_w = cancel.clone();
+            let rest = tokio::task::spawn_blocking(move || {
+                workspace_git::materialize_batch_members(&template, &remaining, cancel_w.as_deref())
+                    .map(|recs| (template.first_record, recs))
+            }).await.map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))?;
+            let (first_record, rest_records) = match rest {
+                Ok(pair) => pair,
+                Err(err) => {
+                    if had_first { let _ = workspace_git::remove(&dirs[0]); }
+                    return Err(err);
+                }
+            };
+            let mut roots = Vec::with_capacity(members.len());
+            if let Some(first) = first_record { roots.push(first.root); }
+            roots.extend(rest_records.into_iter().map(|r| r.root));
+            return Ok(members.iter().cloned().zip(roots).collect());
+        }
+
         let lease = self.writer_lease(&shared).await?;
-        let made = tokio::task::spawn_blocking(move || workspace_git::isolate(&shared, &dir))
-            .await
-            .map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))
-            .flatten();
+        let (first_shared, first_dir) = (shared.clone(), dirs[0].clone());
+        let first = tokio::task::spawn_blocking(move || workspace_git::isolate(&first_shared, &first_dir))
+            .await.map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))?;
         drop(lease);
-        Ok(made?.root)
+        let first = first?;
+        let mut roots = vec![first.root.clone()];
+        if dirs.len() > 1 {
+            let base = first.base_dir().ok_or_else(|| KernelError::Invalid("plain copy missing base dir".into()))?;
+            let (rest_dirs, shared_copy, cancel_w) = (dirs[1..].to_vec(), shared.clone(), cancel.clone());
+            let rest = tokio::task::spawn_blocking(move || -> Result<Vec<PathBuf>, KernelError> {
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = rest_dirs.iter().map(|dir| {
+                        let (s, b, c) = (shared_copy.as_path(), base.as_path(), cancel_w.as_deref());
+                        scope.spawn(move || {
+                            if c.is_some_and(|c| c.load(Ordering::Relaxed)) { return Err(KernelError::Invalid("copy cancelled".into())); }
+                            workspace_git::isolate_plain_copy(s, b, dir).map(|rec| rec.root)
+                        })
+                    }).collect();
+                    handles.into_iter().map(|h| h.join().map_err(|_| KernelError::Invalid("copy worker panicked".into()))?).collect()
+                })
+            }).await.map_err(|err| KernelError::Invalid(format!("copy task failed: {err}")))?;
+            match rest {
+                Ok(more) => roots.extend(more),
+                Err(err) => { for dir in &dirs { let _ = workspace_git::remove(dir); } return Err(err); }
+            }
+        }
+        Ok(members.iter().cloned().zip(roots).collect())
     }
 
     /// Returns the copy directory of `member` if it exists, or `None` when absent or blocked by a non-directory.

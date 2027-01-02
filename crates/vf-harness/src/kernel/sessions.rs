@@ -153,7 +153,7 @@ fn team_preview(conn: &Connection, team: i64) -> Result<(String, Option<String>)
 }
 
 /// The first post a person made to `team`, which is the brief that started it.
-fn team_brief(conn: &Connection, team: i64) -> Result<String, KernelError> {
+pub(in crate::kernel) fn team_brief(conn: &Connection, team: i64) -> Result<String, KernelError> {
     let body: Option<String> = conn
         .query_row(
             &format!("{MAIN_POSTS} AND m.source_node IS NULL ORDER BY m.id LIMIT 1"),
@@ -207,7 +207,7 @@ fn preview(conn: &Connection, head: Option<i64>) -> Result<String, KernelError> 
     Ok(body.as_deref().map(excerpt).unwrap_or_default())
 }
 
-fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelError> {
+pub(in crate::kernel) fn first_user_text(conn: &Connection, session: i64) -> Result<String, KernelError> {
     let body: Option<String> = conn
         .query_row(
             "SELECT body FROM node

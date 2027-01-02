@@ -500,30 +500,25 @@ fn snapshot(conn: &Connection, team: i64) -> Result<SnapshotData, KernelError> {
     }).collect();
     let external_leads = {
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id, s.title, s.uid, t.receive_external
+            "SELECT t.id, s.id, s.title, s.uid, t.receive_external
              FROM team t JOIN session s ON s.id = t.lead_session_id
              WHERE t.id <> ?1 AND s.archived = 0
+               AND EXISTS (SELECT 1 FROM message m JOIN delivery d ON d.message_id = m.id
+                   JOIN member x ON x.session_id = d.recipient WHERE x.team_id = t.id)
              ORDER BY t.id",
         )?;
-        let rows = stmt.query_map([team], |row| {
-            let team_id: i64 = row.get(0)?;
-            let raw_title: String = row.get(1)?;
-            let lead_session: String = row.get(2)?;
-            let receive_external: bool = row.get(3)?;
-            let trimmed = raw_title.trim();
-            let display = if trimmed.is_empty() {
-                format!("Team {team_id}")
-            } else {
-                trimmed.to_owned()
-            };
-            Ok(ExternalLeadOption {
-                team: team_id,
-                name: display,
-                lead_session,
-                receive_external,
-            })
-        })?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()?
+        let rows = stmt
+            .query_map([team], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, bool>(4)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (team_id, lead_id, raw_title, lead_session, receive_external) in rows {
+            let mut display = raw_title.trim().to_owned();
+            if display.is_empty() { display = super::super::sessions::team_brief(conn, team_id)?; }
+            if display.is_empty() { display = super::super::sessions::first_user_text(conn, lead_id)?; }
+            if display.is_empty() { continue; }
+            out.push(ExternalLeadOption { team: team_id, name: display, lead_session, receive_external });
+        }
+        out
     };
     let db_changes = {
         let mut stmt = conn.prepare_cached(

@@ -392,6 +392,16 @@ async fn team_snapshot_projects_handoffs_changes_external_leads_and_wait_events(
             params![member, lead, start],
         )?;
         tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, 2)", [other_lead])?;
+        tx.execute(
+            "INSERT INTO message (sender_scope, op, body, target, created_ms)
+             VALUES ('person', 'seed-docs', 'docs brief', 'lead', 1)",
+            [],
+        )?;
+        let docs_msg = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO delivery (message_id, recipient, status) VALUES (?1, ?2, 'delivered')",
+            params![docs_msg, other_lead],
+        )?;
         Ok(())
     })
     .unwrap();
@@ -682,4 +692,68 @@ async fn speed_sums_cover_every_call_of_each_member_and_the_session() {
     for (index, speed) in [lead_speed, worker_speed, retired_speed].into_iter().enumerate() {
         assert_eq!(kernel.snapshot(&addrs[index]).unwrap().session_speed, Some(speed));
     }
+}
+
+#[tokio::test]
+async fn external_leads_filters_empty_teams_and_falls_back_without_team_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let (kernel, addrs, mut conn) = sessions(dir.path(), 5).await;
+    let [lead1, lead2, lead3, lead4, lead5] =
+        [0, 1, 2, 3, 4].map(|i| id_of(&conn, &addrs[i].session));
+    let lead4_user = append(&mut conn, lead4, "user", "First user prompt for team four", Value::Null);
+    let _ = lead4_user;
+    let lead4_call = append(&mut conn, lead4, "tool_call", "", json!({"tool": "send"}));
+    let lead5_call = append(&mut conn, lead5, "tool_call", "", json!({"tool": "send"}));
+    db::write_tx(&mut conn, |tx| {
+        for (team_id, session_id) in [(1, lead1), (2, lead2), (3, lead3), (4, lead4), (5, lead5)] {
+            tx.execute("UPDATE session SET title = '' WHERE id = ?1", [session_id])?;
+            tx.execute(
+                "INSERT INTO team (id, lead_session_id, preset, budget) VALUES (?1, ?2, 'workspace_write', '{}')",
+                params![team_id, session_id],
+            )?;
+            tx.execute("INSERT INTO member (session_id, team_id) VALUES (?1, ?2)", params![session_id, team_id])?;
+        }
+        // Team 2: empty (no messages) -> must be filtered out.
+        // Team 3: person brief message -> falls back to team_brief.
+        tx.execute(
+            "INSERT INTO message (sender_scope, op, body, target, created_ms)
+             VALUES ('person', 'brief-3', 'Ship the search index', 'lead', 1)",
+            [],
+        )?;
+        let m3 = tx.last_insert_rowid();
+        tx.execute("INSERT INTO delivery (message_id, recipient, status) VALUES (?1, ?2, 'delivered')", params![m3, lead3])?;
+        // Team 4: internal message only (source_node NOT NULL) + user node -> falls back to first_user_text.
+        tx.execute(
+            "INSERT INTO message (sender_scope, op, body, target, source_node, created_ms)
+             VALUES ('call', 'msg-4', 'internal note', 'lead', ?1, 2)",
+            [lead4_call],
+        )?;
+        let m4 = tx.last_insert_rowid();
+        tx.execute("INSERT INTO delivery (message_id, recipient, status) VALUES (?1, ?2, 'delivered')", params![m4, lead4])?;
+        // Team 5: internal message only, no person brief, no user node -> skipped, never "Team 5".
+        tx.execute(
+            "INSERT INTO message (sender_scope, op, body, target, source_node, created_ms)
+             VALUES ('call', 'msg-5', 'orphan note', 'lead', ?1, 3)",
+            [lead5_call],
+        )?;
+        let m5 = tx.last_insert_rowid();
+        tx.execute("INSERT INTO delivery (message_id, recipient, status) VALUES (?1, ?2, 'delivered')", params![m5, lead5])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let snap = kernel.team_snapshot(1).unwrap();
+    let names: Vec<(i64, &str)> = snap
+        .external_leads
+        .iter()
+        .map(|e| (e.team, e.name.as_str()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (3, "Ship the search index"),
+            (4, "First user prompt for team four"),
+        ]
+    );
+    assert!(snap.external_leads.iter().all(|e| !e.name.starts_with("Team ")));
 }

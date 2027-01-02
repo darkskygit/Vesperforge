@@ -459,3 +459,96 @@ async fn wait_ends_the_turn_until_a_reply() {
         ]
     );
 }
+
+#[tokio::test]
+async fn unrelated_member_post_waking_waiting_lead_clears_wait_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut team, member_a) = started(dir.path(), false).await;
+
+    // Create a second member B and make Lead wait on an unanswered message to member A.
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let member_b = team
+        .kernel
+        .open(ws, HostInjection::default())
+        .await
+        .unwrap();
+    let member_b_id = id_of(&team.conn, &member_b.session);
+    let lead_node = nodes(&team.kernel, &team.lead).last().unwrap().id;
+    let req_to_a: i64 = db::write_tx(&mut team.conn, |tx| {
+        tx.execute(
+            "INSERT INTO member (session_id, team_id, started_by, source_node) VALUES (?1, 1, ?2, ?3)",
+            params![member_b_id, team.lead_id, lead_node],
+        )?;
+        tx.execute(
+            "INSERT INTO message (sender_scope, op, body, target, needs_reply, source_node, created_ms)
+             VALUES ('call', 'req-a', 'analyze arch', ?1, 1, ?2, 10)",
+            params![member_a.session, lead_node],
+        )?;
+        let req = tx.last_insert_rowid();
+        let wait = json!({ "kind": "inbox", "target": member_a.session, "request_id": req });
+        tx.execute(
+            "UPDATE member SET wait_for = ?1 WHERE session_id = ?2",
+            params![wait.to_string(), team.lead_id],
+        )?;
+        Ok(req)
+    })
+    .unwrap();
+    let _ = req_to_a;
+
+    // Member B sends an unrelated report (reply_to = NULL) to Lead.
+    let mut lead_events = team.kernel.subscribe(&team.lead, Cursor::Live).unwrap();
+    let b_node = db::write_tx(&mut team.conn, |tx| {
+        tx.execute(
+            "INSERT INTO node (session_id, kind, body, created_ms)
+             VALUES (?1, 'tool_call', '', 11)",
+            [member_b_id],
+        )?;
+        let src = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO message (sender_scope, op, body, target, source_node, created_ms)
+             VALUES ('call', 'report-b', 'need a hint', 'lead', ?1, 12)",
+            [src],
+        )?;
+        let msg = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO delivery (message_id, recipient, status) VALUES (?1, ?2, 'delivered')",
+            params![msg, team.lead_id],
+        )?;
+        Ok(src)
+    })
+    .unwrap();
+    let _ = b_node;
+
+    // Waking Lead adopts B's post, immediately clears Lead's stale wait_for, and runs Lead.
+    team.kernel.wake_team(team.lead_id);
+    loop {
+        let env = lead_events.next().await.unwrap();
+        if matches!(
+            env.ev,
+            ServerEvent::RunState { phase: RunPhase::Running, .. }
+        ) {
+            break;
+        }
+    }
+    let snap = team.kernel.team_snapshot(1).unwrap();
+    assert!(
+        snap.wait_for.is_empty(),
+        "waking Lead with member B's post must clear stale wait_for while running"
+    );
+    let lead_view = snap.members.iter().find(|m| m.session == team.lead.session).unwrap();
+    assert_eq!(lead_view.run.as_ref().map(|r| r.status.as_str()), Some("running"));
+
+    team.release_hint.send_replace(true);
+    until_ended(&mut lead_events).await;
+
+    let lead_wait: Option<String> = team
+        .conn
+        .query_row(
+            "SELECT wait_for FROM member WHERE session_id = ?1",
+            [team.lead_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(lead_wait, None, "Lead wait_for must remain cleared after run ends");
+}
