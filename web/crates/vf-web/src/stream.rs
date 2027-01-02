@@ -1,7 +1,6 @@
 use crate::ui::surface::{FloatDepth, FloatKind, float};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -834,7 +833,7 @@ pub struct StreamFold {
     piece_tops: Vec<(PieceKey, f32)>,
     turn_layouts: Rc<BTreeMap<i64, TurnLayoutEntry>>,
     /// Incremental paragraph wrap cache for expanded reasoning steps (sentinel `0` for live).
-    pub(crate) thought_wraps: HashMap<i64, ThoughtWrapCache>,
+    pub(crate) thought_wraps: HashMap<i64, crate::prose::ProseStreamCache>,
     /// Inner scroll state for expanded reasoning steps.
     pub(crate) thought_scrolls: HashMap<i64, ThoughtScroll>,
     /// Live output tail state machine for running/holding `bash` steps.
@@ -950,109 +949,15 @@ pub(crate) fn sample_hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
-fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h = DefaultHasher::new();
-    bytes.hash(&mut h);
-    h.finish()
-}
-
-/// Append-only incremental paragraph wrap cache storing byte ranges into the source text.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct ThoughtWrapCache {
-    width_bits: u32,
-    font_size_bits: u32,
-    measurer_rev: u64,
-    committed_bytes: usize,
-    committed_lines: usize,
-    total_bytes: usize,
-    committed_hash: u64,
-    tail_hash: u64,
-    pub(crate) lines: Vec<Range<usize>>,
-    pub(crate) breaks: Vec<SpanBreak>,
-    pub(crate) widths: Vec<f32>,
-}
-
 /// Supplies a pre-measured line width to `SceneBuilder::selectable_text` without re-invoking
 /// the host text measurer on steady or scrolling frames.
+#[cfg(test)]
 pub(crate) struct FixedWidthMeasurer(pub(crate) f32);
 
+#[cfg(test)]
 impl TextMeasurer for FixedWidthMeasurer {
     fn measure_width(&self, _text: &str, _size_px: f32, _mono: bool, _weight: FontWeight) -> f32 {
         self.0
-    }
-}
-
-impl ThoughtWrapCache {
-    pub(crate) fn update(
-        &mut self,
-        text: &str,
-        max_w: f32,
-        tm: vf_gpui::text::TypeMetrics,
-        measurer: &dyn TextMeasurer,
-    ) {
-        let w_bits = max_w.to_bits();
-        let fs_bits = tm.size.to_bits();
-        let m_rev = measurer.measurement_revision();
-        let same_metrics = self.width_bits == w_bits
-            && self.font_size_bits == fs_bits
-            && self.measurer_rev == m_rev;
-        let bytes = text.as_bytes();
-        let prefix_matches = same_metrics
-            && self.committed_bytes <= bytes.len()
-            && text.is_char_boundary(self.committed_bytes)
-            && sample_hash(&bytes[..self.committed_bytes]) == self.committed_hash;
-
-        if prefix_matches
-            && self.total_bytes == bytes.len()
-            && hash_bytes(&bytes[self.committed_bytes..]) == self.tail_hash
-        {
-            return;
-        }
-
-        let base_offset = if prefix_matches && bytes.len() >= self.total_bytes {
-            self.lines.truncate(self.committed_lines);
-            self.breaks.truncate(self.committed_lines);
-            self.widths.truncate(self.committed_lines);
-            self.committed_bytes
-        } else {
-            self.lines.clear();
-            self.breaks.clear();
-            self.widths.clear();
-            self.width_bits = w_bits;
-            self.font_size_bits = fs_bits;
-            self.measurer_rev = m_rev;
-            self.committed_bytes = 0;
-            self.committed_lines = 0;
-            0
-        };
-
-        let tail = &text[base_offset..];
-        let tail_ptr = tail.as_ptr() as usize;
-        for (line_str, after_str) in
-            wrap_text_lines_with_breaks(measurer, tail, max_w, tm.size, false, FontWeight::Regular)
-        {
-            let rel_start = line_str.as_ptr() as usize - tail_ptr;
-            let abs_start = base_offset + rel_start;
-            let abs_end = abs_start + line_str.len();
-            self.lines.push(abs_start..abs_end);
-            self.breaks.push(SpanBreak::from_whitespace(after_str));
-            let line_w = if line_str.is_empty() {
-                0.0
-            } else {
-                measurer.measure_width(line_str, tm.size, false, FontWeight::Regular)
-            };
-            self.widths.push(line_w);
-        }
-
-        if let Some(rel_nl) = tail.rfind('\n') {
-            let new_committed = base_offset + rel_nl + 1;
-            let new_lines = self.lines.iter().take_while(|r| r.start < new_committed).count();
-            self.committed_bytes = new_committed;
-            self.committed_lines = new_lines;
-        }
-        self.total_bytes = bytes.len();
-        self.committed_hash = sample_hash(&bytes[..self.committed_bytes]);
-        self.tail_hash = hash_bytes(&bytes[self.committed_bytes..]);
     }
 }
 
@@ -1508,9 +1413,22 @@ pub fn render_work_stream(
             fold.piece_tops.extend(entry.piece_offs.iter().map(|&(piece, offset)| ((turn.node_id, piece), top + offset)));
             let bottom = y + entry.height;
             spine_infos.push(spine(y, bottom, entry.first_card_off.map(|off| y + off)));
+            if !turn.hide_prompt && turn.wake.is_none() && turn.session_message.is_none() {
+                let insets = CardInsets::prompt(narrow);
+                if let Some(tm) = turn.team_message() {
+                    crate::prose::keep_stream_layout(&tm.body, (axis_w - insets.left - insets.right).max(120.0), revision, crate::prose::Surface::Prompt);
+                } else {
+                    let (_, _, _, text_w) = prompt_aux_metrics(scene, pal, measurer, turn, axis_w, narrow, fold.coarse_pointer, fold.prompt_menu, read_only);
+                    crate::prose::keep_stream_layout(&turn.prompt, text_w, revision, crate::prose::Surface::Prompt);
+                }
+            }
             for b in &turn.blocks {
-                if let TurnBlock::Prose(text) = b {
-                    crate::prose::keep_stream_layout(text, prose_w, revision);
+                match b {
+                    TurnBlock::Prose(text) => crate::prose::keep_stream_layout(text, prose_w, revision, crate::prose::Surface::Stream),
+                    TurnBlock::TeamSend { body, .. } if !body.trim().is_empty() => {
+                        crate::prose::keep_stream_layout(body, axis_w, revision, crate::prose::Surface::Stream);
+                    }
+                    _ => {}
                 }
             }
             y = bottom + crate::layout_row::TURN_GAP_Y;
@@ -1871,73 +1789,6 @@ fn reveal_body(
     (top + h, false)
 }
 
-fn render_prompt_line_with_mentions(
-    scene: &mut SceneBuilder,
-    pal: &Palette2026,
-    measurer: &dyn TextMeasurer,
-    line: &str,
-    mut x: f32,
-    y: f32,
-) {
-    let prompt_tm = TypeRole::Prompt.metrics();
-    let mono_tm = TypeRole::Mono.metrics();
-    let mut i = 0;
-    let bytes = line.as_bytes();
-    let mut plain_start = 0;
-    while let Some(&ch) = bytes.get(i) {
-        let at_boundary = i == 0 || bytes.get(i - 1).is_some_and(|b| b.is_ascii_whitespace());
-        let is_sigil = (ch == b'@' || ch == b'/') && at_boundary;
-        if is_sigil {
-            let mut end = i + 1;
-            while bytes.get(end).is_some_and(|b| !b.is_ascii_whitespace()) {
-                end += 1;
-            }
-            if end > i + 1
-                && let Some(tok) = line.get(i..end)
-            {
-                if i > plain_start
-                    && let Some(plain) = line.get(plain_start..i)
-                {
-                    scene.selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), plain,
-                        pal.fg1, measurer, prompt_tm, FontWeight::Medium, false, None);
-                    x += measurer.measure_width(plain, prompt_tm.size, false, FontWeight::Medium);
-                }
-                let pw = measurer.measure_width(tok, mono_tm.size, true, FontWeight::Regular) + 8.0;
-                let pill_r = Rect::new(x, y + 1.0, pw, 20.0);
-                scene.fill_rect(pill_r, pal.sel, R_CHIP - 2.0);
-                label_in(scene, pill_r, tok, pal.fg1, mono_tm, FontWeight::Regular, TextAlign::Center);
-                scene.record_selectable_text(Rect::new(pill_r.x + 4.0, y, 0.0, prompt_tm.line_height),
-                    tok, measurer, mono_tm, FontWeight::Regular);
-                if let Some(rest) = tok.strip_prefix('@')
-                    && rest != "diff"
-                {
-                    let target = rest.split(":L").next().unwrap_or(rest);
-                    if !target.is_empty() {
-                        hit(scene, pill_r, "topbar:changes", target.to_owned());
-                    }
-                }
-                x += pw + 2.0;
-                i = end;
-                plain_start = end;
-                continue;
-            }
-        }
-        i += 1;
-        while i < bytes.len() && !line.is_char_boundary(i) {
-            i += 1;
-        }
-    }
-    if plain_start < line.len()
-        && let Some(tail) = line.get(plain_start..)
-    {
-        scene.selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), tail,
-            pal.fg1, measurer, prompt_tm, FontWeight::Medium, false, None);
-    } else if line.is_empty() {
-        scene.record_selectable_text(Rect::new(x, y, 0.0, prompt_tm.line_height), "",
-            measurer, prompt_tm, FontWeight::Medium);
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 /// Draws attachment thumbnails laid out by `thumb_layout` from `(x, y)`. An image opens the viewer
 /// at `{owner}:{index}`, and another file shows its extension.
@@ -2035,20 +1886,11 @@ fn render_team_message_block(
     let bubble_y = y + head_h + TEAM_MSG_HEAD_GAP;
     let insets = CardInsets::prompt(narrow);
     let text_max_w = (w - insets.left - insets.right).max(120.0);
-    let all_lines: Vec<_> = wrap_text_lines_with_breaks(
-        measurer,
-        &tm.body,
-        text_max_w,
-        prompt_tm.size,
-        false,
-        FontWeight::Medium,
-    )
-    .collect();
     let expand_key = format!("team_in:{}", turn.node_id);
-    let expanded = fold.expanded_previews.contains(&expand_key);
-    let hidden = if expanded { 0 } else { all_lines.len().saturating_sub(TEAM_MSG_MAX_LINES) };
-    let shown_count = if hidden > 0 { TEAM_MSG_MAX_LINES } else { all_lines.len().max(1) };
-    let text_h = shown_count as f32 * prompt_tm.line_height;
+    let max_lines = (!fold.expanded_previews.contains(&expand_key)).then_some(TEAM_MSG_MAX_LINES);
+    let clip = crate::prose::measure_clipped(measurer, &tm.body, text_max_w, crate::prose::Surface::Prompt, max_lines);
+    let text_h = clip.height.max(prompt_tm.line_height);
+    let hidden = clip.hidden_lines;
     let more_h = if hidden > 0 { meta_tm.line_height + 4.0 } else { 0.0 };
     let thumbs = thumb_layout(&turn.attachments, text_max_w, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
@@ -2067,18 +1909,7 @@ fn render_team_message_block(
 
     let ty = card.y + insets.top;
     let start = scene.selectable_len();
-    for (li, (line, after)) in all_lines.into_iter().take(shown_count).enumerate() {
-        let line_start = scene.selectable_len();
-        render_prompt_line_with_mentions(
-            scene,
-            pal,
-            measurer,
-            line,
-            card.x + insets.left,
-            ty + (li as f32) * prompt_tm.line_height,
-        );
-        scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
-    }
+    crate::prose::render_clipped(scene, pal, measurer, &tm.body, card.x + insets.left, ty, text_max_w, crate::prose::Surface::Prompt, max_lines);
     scene.selectable_break(start, SpanBreak::Block);
 
     if hidden > 0 {
@@ -2124,7 +1955,6 @@ fn render_team_send_block(
     fold: &StreamFold,
 ) -> f32 {
     let meta_tm = TypeRole::Meta.metrics();
-    let prose_tm = TypeRole::Prose.metrics();
     let head_h = meta_tm.line_height;
     let head_cy = y + head_h * 0.5;
     scene.icon(
@@ -2173,39 +2003,15 @@ fn render_team_send_block(
 
     let mut cur_y = y + head_h + TEAM_MSG_HEAD_GAP;
     if !body.trim().is_empty() {
-        let all_lines: Vec<_> = wrap_text_lines_with_breaks(
-            measurer,
-            body,
-            w,
-            prose_tm.size,
-            false,
-            FontWeight::Regular,
-        )
-        .collect();
         let expand_key = format!("team_out:{call_node_id}");
-        let expanded = fold.expanded_previews.contains(&expand_key);
-        let hidden = if expanded { 0 } else { all_lines.len().saturating_sub(TEAM_MSG_MAX_LINES) };
-        let shown_count = if hidden > 0 { TEAM_MSG_MAX_LINES } else { all_lines.len() };
+        let max_lines = (!fold.expanded_previews.contains(&expand_key)).then_some(TEAM_MSG_MAX_LINES);
         let start = scene.selectable_len();
         scene.set_selectable_owner(turn_node, (block_idx + 1) as u32);
-        for (li, (line, after)) in all_lines.into_iter().take(shown_count).enumerate() {
-            let line_start = scene.selectable_len();
-            scene.selectable_text(
-                Rect::new(x, cur_y + li as f32 * prose_tm.line_height, 0.0, prose_tm.line_height),
-                line,
-                pal.fg1,
-                measurer,
-                prose_tm,
-                FontWeight::Regular,
-                false,
-                Some(w),
-            );
-            scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
-        }
+        let clip = crate::prose::render_clipped(scene, pal, measurer, body, x, cur_y, w, crate::prose::Surface::Stream, max_lines);
         scene.selectable_break(start, SpanBreak::Block);
-        cur_y += shown_count as f32 * prose_tm.line_height;
-        if hidden > 0 {
-            let more_label = format!("+{hidden} lines");
+        cur_y += clip.height;
+        if clip.hidden_lines > 0 {
+            let more_label = format!("+{} lines", clip.hidden_lines);
             let more_w = measurer.measure_width(&more_label, meta_tm.size, false, FontWeight::Medium);
             cur_y += 4.0;
             let more_r = Rect::new(x, cur_y, more_w, meta_tm.line_height);
@@ -2217,6 +2023,23 @@ fn render_team_send_block(
         }
     }
     cur_y
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prompt_aux_metrics(
+    scene: &SceneBuilder, pal: &Palette2026, measurer: &dyn TextMeasurer, turn: &StreamTurn,
+    w: f32, narrow: bool, coarse: bool, prompt_menu: bool, read_only: bool,
+) -> (f32, f32, bool, f32) {
+    let insets = CardInsets::prompt(narrow);
+    let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
+    let sib_size = crate::tokens::pointer_size(22.0, coarse);
+    let count_w = badge_width(measurer, &label, BadgeStyle::new(pal.fg3, TypeRole::mono_meta())).max(sib_size);
+    let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
+    let more_w = if prompt_menu { if narrow && sib_w == 0.0 { 26.0 } else { 44.0 } } else { 0.0 };
+    let branch_footer = sib_w > 0.0 && (scene.viewport_width() < crate::tokens::PHONE_BREAKPOINT
+        || (prompt_menu && w - insets.left - insets.right - sib_w - more_w - 12.0 < 120.0));
+    let aux_w = more_w + if branch_footer { 0.0 } else { sib_w };
+    (sib_size, count_w, branch_footer, (w - insets.left - insets.right - aux_w - 12.0).max(120.0))
 }
 
 fn render_prompt_block(
@@ -2242,27 +2065,12 @@ fn render_prompt_block(
     let pad_r = insets.right;
     let pad_v = insets.top;
 
-    // Right aux cluster width
     let label = format!("{}/{}", turn.sibling_idx, turn.sibling_total);
-    let sib_size = crate::tokens::pointer_size(22.0, coarse);
-    let count_w = badge_width(measurer, &label, BadgeStyle::new(pal.fg3, TypeRole::mono_meta())).max(sib_size);
-    let sib_w = if !read_only && turn.sibling_total > 1 { sib_size * 2.0 + count_w } else { 0.0 };
-    let more_w = if prompt_menu { if narrow && sib_w == 0.0 { 26.0 } else { 44.0 } } else { 0.0 };
-    let branch_footer = sib_w > 0.0 && (scene.viewport_width() < crate::tokens::PHONE_BREAKPOINT
-        || (prompt_menu && w - pad_l - pad_r - sib_w - more_w - 12.0 < 120.0));
-    let aux_w = more_w + if branch_footer { 0.0 } else { sib_w };
-
-    let text_max_w = (w - pad_l - pad_r - aux_w - 12.0).max(120.0);
-    let lines: Vec<_> = wrap_text_lines_with_breaks(
-        measurer,
-        &turn.prompt,
-        text_max_w,
-        prompt_tm.size,
-        false,
-        FontWeight::Medium,
-    )
-    .collect();
-    let text_h = (lines.len().max(1) as f32) * prompt_tm.line_height;
+    let (sib_size, count_w, branch_footer, text_max_w) =
+        prompt_aux_metrics(scene, pal, measurer, turn, w, narrow, coarse, prompt_menu, read_only);
+    let text_h = crate::prose::cached_layout(measurer, &turn.prompt, text_max_w, crate::prose::Surface::Prompt)
+        .height
+        .max(prompt_tm.line_height);
     let thumbs = thumb_layout(&turn.attachments, w - pad_l - pad_r, narrow);
     let att_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
     let att_h = if att_h > 0.0 { att_h + 8.0 } else { 0.0 };
@@ -2284,19 +2092,7 @@ fn render_prompt_block(
 
     let ty = card.y + pad_v;
     let start = scene.selectable_len();
-    for (li, (line, after)) in lines.into_iter().enumerate() {
-        let line_start = scene.selectable_len();
-        let lx = card.x + pad_l;
-        render_prompt_line_with_mentions(
-            scene,
-            pal,
-            measurer,
-            line,
-            lx,
-            ty + (li as f32) * prompt_tm.line_height,
-        );
-        scene.selectable_break(line_start, SpanBreak::from_whitespace(after));
-    }
+    crate::prose::render(scene, pal, measurer, &turn.prompt, card.x + pad_l, ty, text_max_w, None, crate::prose::Surface::Prompt);
     scene.selectable_break(start, SpanBreak::Block);
 
     // Thumbnails, 8 px below the text. A click or Space opens the viewer.
@@ -2523,69 +2319,34 @@ fn render_session_message_row(
             }
         }
         let key_size = if coarse { 44.0 } else { 20.0 };
-        let line_h = ui_tm.line_height;
-        let max_lines = ((stage.h * 0.40) / line_h).floor().clamp(4.0, 12.0) as usize;
+        let max_h = ((stage.h * 0.40) / ui_tm.line_height).floor().clamp(4.0, 12.0) * ui_tm.line_height;
         let text_w = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W).max(120.0);
-        let (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha) = if !body_text.is_empty() {
+        let (view_h, total_h, max_scroll, offset_px, scrollbar_alpha) = if !body_text.is_empty() {
             let cache = fold.thought_wraps.entry(node_id).or_default();
-            cache.update(&body_text, text_w, ui_tm, measurer);
-            let total_lines = cache.lines.len();
-            let visible_lines = total_lines.min(max_lines);
-            let view_h = visible_lines as f32 * line_h;
-            let total_h = total_lines as f32 * line_h;
+            cache.update(&body_text, text_w, crate::prose::Surface::Thought, measurer);
+            let total_h = cache.height;
+            let view_h = total_h.min(max_h);
             let max_scroll = (total_h - view_h).max(0.0);
-            let scroll = fold
-                .thought_scrolls
-                .entry(node_id)
-                .or_insert_with(|| ThoughtScroll::at_top(max_scroll));
+            let scroll = fold.thought_scrolls.entry(node_id).or_insert_with(|| ThoughtScroll::at_top(max_scroll));
             scroll.max_scroll = max_scroll;
             scroll.offset_px = scroll.offset_px.clamp(0.0, max_scroll);
-            let offset_px = scroll.offset_px;
-            let scrollbar_alpha = if coarse || max_scroll <= 0.5 {
-                0.0
-            } else {
-                scroll.scrollbar_alpha(now_ms, fold.reduced_motion)
-            };
-            (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha)
+            let alpha = if coarse || max_scroll <= 0.5 { 0.0 } else { scroll.scrollbar_alpha(now_ms, fold.reduced_motion) };
+            (view_h, total_h, max_scroll, scroll.offset_px, alpha)
         } else {
-            (0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            (0.0, 0.0, 0.0, 0.0, 0.0)
         };
         let cache = fold.thought_wraps.get(&node_id);
         let top = bottom;
         bottom = reveal_body(scene, stage, top, shown, opened, |scene| {
             let mut cur_y = top;
-            if let Some(cache) = cache
-                && !body_text.is_empty()
-                && total_lines > 0
-            {
+            if let Some(cache) = cache && !body_text.is_empty() && total_h > 0.0 {
                 let r = Rect::new(x + w - key_size, cur_y, key_size, key_size);
                 scene.icon(IconId::Maximize, Rect::new(r.x + (key_size - 14.0) / 2.0, r.y + (key_size - 14.0) / 2.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
                 crate::ui::hit_with_tooltip(scene, r, "turn:details", format!("{node_id}:{node_id}"), "Open in details", Some("i"));
                 let view_rect = Rect::new(x + STEP_CHEVRON_SLOT, cur_y, text_w, view_h);
                 scene.push_clip(view_rect);
-                let first = (offset_px / line_h).floor().max(0.0) as usize;
-                let last = ((offset_px + view_h) / line_h).ceil().max(0.0).min(total_lines as f32) as usize;
                 let start = scene.selectable_len();
-                for i in first..last {
-                    let line_str = body_text.get(cache.lines[i].clone()).unwrap_or("");
-                    let ly = view_rect.y + i as f32 * line_h - offset_px;
-                    let line_start = scene.selectable_len();
-                    let line_w = cache.widths.get(i).copied().unwrap_or(0.0);
-                    let fixed = FixedWidthMeasurer(line_w);
-                    scene.selectable_text(
-                        Rect::new(view_rect.x, ly, 0.0, line_h),
-                        line_str,
-                        pal.fg2,
-                        &fixed,
-                        ui_tm,
-                        FontWeight::Regular,
-                        false,
-                        None,
-                    );
-                    if let Some(br) = cache.breaks.get(i) {
-                        scene.selectable_break(line_start, br.clone());
-                    }
-                }
+                cache.paint_window(scene, pal, view_rect.x, view_rect.y - offset_px, offset_px, view_h);
                 scene.selectable_break(start, SpanBreak::Block);
                 let fade_h = 16.0_f32.min(view_h);
                 if offset_px > 0.5 && fade_h > 0.0 {
@@ -3572,76 +3333,34 @@ fn render_step(
             if shown > 0.0 {
                 let text = detail.as_str();
                 let tm = TypeRole::Ui.metrics();
-                let line_h = tm.line_height;
-                let max_lines = ((stage.h * 0.40) / line_h).floor().clamp(4.0, 12.0) as usize;
+                let max_h = ((stage.h * 0.40) / tm.line_height).floor().clamp(4.0, 12.0) * tm.line_height;
                 let text_w = (w - key_size - STEP_CHEVRON_SLOT).min(PROSE_MAX_W).max(120.0);
-                let (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha) = if !text.is_empty() {
+                let (view_h, total_h, max_scroll, offset_px, scrollbar_alpha) = if !text.is_empty() {
                     let cache = fold.thought_wraps.entry(*node_id).or_default();
-                    cache.update(text, text_w, tm, measurer);
-                    let total_lines = cache.lines.len();
-                    let visible_lines = total_lines.min(max_lines);
-                    let view_h = visible_lines as f32 * line_h;
-                    let total_h = total_lines as f32 * line_h;
+                    cache.update(text, text_w, crate::prose::Surface::Thought, measurer);
+                    let total_h = cache.height;
+                    let view_h = total_h.min(max_h);
                     let max_scroll = (total_h - view_h).max(0.0);
-                    let scroll = fold
-                        .thought_scrolls
-                        .entry(*node_id)
-                        .or_insert_with(|| ThoughtScroll::at_bottom(max_scroll));
+                    let scroll = fold.thought_scrolls.entry(*node_id).or_insert_with(|| ThoughtScroll::at_bottom(max_scroll));
                     scroll.max_scroll = max_scroll;
-                    if fold.coarse_pointer || scroll.stick_bottom {
-                        scroll.offset_px = max_scroll;
-                    } else {
-                        scroll.offset_px = scroll.offset_px.clamp(0.0, max_scroll);
-                    }
-                    let offset_px = scroll.offset_px;
-                    let scrollbar_alpha = if fold.coarse_pointer || max_scroll <= 0.5 {
-                        0.0
-                    } else {
-                        scroll.scrollbar_alpha(now_ms, fold.reduced_motion)
-                    };
-                    (total_lines, view_h, total_h, max_scroll, offset_px, scrollbar_alpha)
+                    scroll.offset_px = if fold.coarse_pointer || scroll.stick_bottom { max_scroll } else { scroll.offset_px.clamp(0.0, max_scroll) };
+                    let alpha = if fold.coarse_pointer || max_scroll <= 0.5 { 0.0 } else { scroll.scrollbar_alpha(now_ms, fold.reduced_motion) };
+                    (view_h, total_h, max_scroll, scroll.offset_px, alpha)
                 } else {
-                    (0, 0.0, 0.0, 0.0, 0.0, 0.0)
+                    (0.0, 0.0, 0.0, 0.0, 0.0)
                 };
                 let cache = fold.thought_wraps.get(node_id);
                 let coarse = fold.coarse_pointer;
                 let top = y;
                 y = reveal_body(scene, stage, top, shown, opened, |scene| {
                     let mut y = top;
-                    if let Some(cache) = cache
-                        && !text.is_empty()
-                        && total_lines > 0
-                    {
+                    if let Some(cache) = cache && !text.is_empty() && total_h > 0.0 {
                         scene.set_selectable_owner(turn.node_id, (idx + 1) as u32);
                         detail_key(scene, y, *node_id);
                         let view_rect = Rect::new(x + STEP_CHEVRON_SLOT, y, text_w, view_h);
                         scene.push_clip(view_rect);
-                        let first = (offset_px / line_h).floor().max(0.0) as usize;
-                        let last = ((offset_px + view_h) / line_h)
-                            .ceil()
-                            .max(0.0)
-                            .min(total_lines as f32) as usize;
                         let start = scene.selectable_len();
-                        for i in first..last {
-                            let line_str = text.get(cache.lines[i].clone()).unwrap_or("");
-                            let ly = view_rect.y + i as f32 * line_h - offset_px;
-                            let line_start = scene.selectable_len();
-                            let line_w = cache.widths.get(i).copied().unwrap_or(0.0);
-                            let fixed = FixedWidthMeasurer(line_w);
-                            scene.selectable_text(
-                                Rect::new(view_rect.x, ly, 0.0, line_h),
-                                line_str,
-                                pal.fg2,
-                                &fixed,
-                                tm,
-                                FontWeight::Regular,
-                                false,
-                                None,
-                            );
-                            if let Some(br) = cache.breaks.get(i) {
-                                scene.selectable_break(line_start, br.clone());
-                            }
-                        }
+                        cache.paint_window(scene, pal, view_rect.x, view_rect.y - offset_px, offset_px, view_h);
                         scene.selectable_break(start, SpanBreak::Block);
                         let fade_h = 16.0_f32.min(view_h);
                         if offset_px > 0.5 && fade_h > 0.0 {

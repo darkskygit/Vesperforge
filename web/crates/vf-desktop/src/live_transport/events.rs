@@ -94,6 +94,10 @@ impl LiveTransport {
                         return false;
                     }
                     let flags = app.ingest_wire_event(env);
+                    if (flags & vf_web::app::EVENT_RESYNC_BRANCH) != 0 {
+                        if slot == StreamSlot::TeamLead { if let Some(tid) = app.active_team_id() { self.load_team_snapshot(app, tid, false); } }
+                        else if !session_uid.is_empty() { let b = app.state.active_branch_id().unwrap_or("main").to_owned(); self.load_branch_snapshot(app, &session_uid, &b, super::fetch::AfterLoad::Nothing); }
+                    }
                     if slot == StreamSlot::MainBranch
                         && (flags & EVENT_REFRESH_DIFF) != 0
                         && !session_uid.is_empty()
@@ -131,8 +135,11 @@ impl LiveTransport {
                     serde_json::from_str::<vf_harness_proto::events::PluginViewPatch>(&data)
                         .is_ok_and(|patch| app.ingest_global_plugin_patch(patch))
                 }
-                StreamSlot::MemberPeek => serde_json::from_str::<Envelope>(&data)
-                    .is_ok_and(|env| app.ingest_peek_event(&session_uid, env)),
+                StreamSlot::MemberPeek => serde_json::from_str::<Envelope>(&data).is_ok_and(|env| {
+                    let f = app.ingest_peek_event(&session_uid, env);
+                    if (f & vf_web::app::EVENT_RESYNC_BRANCH) != 0 { self.execute_one(app, ClientIntent::LoadMemberPeek { session_uid }, g); }
+                    f != 0
+                }),
             },
             TransportEventInner::SseClosed {
                 g,

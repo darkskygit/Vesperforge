@@ -54,3 +54,6 @@ pub mod workbench;
 pub mod wasm_api;
 
 mod tree_nav;
+
+#[cfg(test)]
+mod prose_steer_resync_tests;

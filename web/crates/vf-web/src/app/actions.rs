@@ -183,11 +183,17 @@ impl VfWebApp {
             self.plugin_views.parents.clear();
             self.close_team_context_popover();
             if matches!(next, crate::inspector::RightStageMode::Team)
-                && let Some(team) = &self.team
-                && self.team_selected_member.is_none()
+                && let Some(team) = &mut self.team
             {
-                self.team_selected_member = Some(team.snapshot.lead.clone());
-                self.peek_activity = crate::inspector::PeekActivity::for_team_member();
+                let sid = self.state.session.as_ref().map_or("", |s| s.uid.as_str());
+                let bid = self.state.active_branch_id().unwrap_or("main");
+                if self.composer.draft_for(sid, bid).text.trim().is_empty() && team.reply_to.is_none() {
+                    team.selected_targets = vec!["lead".to_owned()];
+                }
+                if self.team_selected_member.is_none() {
+                    self.team_selected_member = Some(team.snapshot.lead.clone());
+                    self.peek_activity = crate::inspector::PeekActivity::for_team_member();
+                }
             }
             if !matches!(next, crate::inspector::RightStageMode::Team) {
                 self.peek_stream = None;
@@ -198,15 +204,15 @@ impl VfWebApp {
             return true;
         }
         if action == "team:peek" {
-            let Some(team_id) = self.team.as_ref().and_then(|team| {
-                team.snapshot
-                    .members
-                    .iter()
-                    .any(|member| member.session == payload)
-                    .then_some(team.snapshot.team)
-            }) else {
-                return true;
-            };
+            let (sid, bid) = (self.state.session.as_ref().map_or("", |s| s.uid.as_str()), self.state.active_branch_id().unwrap_or("main"));
+            let draft_empty = self.composer.draft_for(sid, bid).text.trim().is_empty();
+            let Some((team_id, active_target)) = self.team.as_ref().and_then(|team| {
+                let m = team.snapshot.members.iter().find(|m| m.session == payload)?;
+                let target = (m.status == "active" && !team.snapshot.archived && draft_empty && team.reply_to.is_none())
+                    .then(|| if m.lead { "lead".to_owned() } else { payload.to_owned() });
+                Some((team.snapshot.team, target))
+            }) else { return true; };
+            if let (Some(team), Some(target)) = (&mut self.team, active_target) { team.selected_targets = vec![target]; }
             self.close_team_context_popover();
             if team_id > 0 {
                 self.closed_team_panels.remove(&team_id);
@@ -1673,8 +1679,18 @@ impl VfWebApp {
                     });
                 }
             }
+            "deck:bg" => {
+                if !(self.address_loading || self.team_create.is_some()
+                    || self.team.as_ref().is_some_and(|t| t.snapshot.archived)
+                    || self.global.route.is_some() || self.state.is_read_only_member())
+                {
+                    self.composer.model_menu_open = false; self.composer.usage_popover_open = false;
+                    self.permission_menu_open = false; self.fold.deferred_split_menu = None;
+                    self.composer.focused = true; intents.push(ClientIntent::FocusComposer);
+                }
+            }
             // Regions that only swallow a click so it does not reach what lies below.
-            "deck:bg" | "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
+            "topbar:bg" | "rail:bg" | "inspector:bg" | "palette:scrim" | "palette:panel"
             | "composer:usage_popover" | "composer:menu_bg" | "host_menu:bg"
             | "turn:hover" | "dialog:surface" | "team:post_hover" | "team:delivery" | "btw:card" => {}
             "composer:attach" => {

@@ -9,6 +9,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::Range;
 use std::rc::Rc;
 
 use vf_gpui::layout::Rect;
@@ -67,7 +68,11 @@ struct Style {
     italic: bool,
     strike: bool,
     code: bool,
+    mention: bool,
 }
+
+#[derive(Clone, Copy, Debug, Default)]
+struct InlineOpts { mentions: bool, leading_cmd: bool }
 
 /// One run of inline text with one style.
 #[derive(Clone, Debug, PartialEq)]
@@ -230,7 +235,7 @@ fn autolink_len(s: &str) -> usize {
     if trimmed.len() > "https://".len() { trimmed.len() } else { 0 }
 }
 
-fn inline_into(src: &str, style: Style, link: Option<&str>, out: &mut Vec<Piece>) {
+fn inline_into(src: &str, style: Style, link: Option<&str>, opts: InlineOpts, out: &mut Vec<Piece>) {
     let mut plain_start = 0;
     let mut i = 0;
     let flush = |out: &mut Vec<Piece>, from: usize, to: usize| push_piece(out, &src[from..to], style, link);
@@ -269,7 +274,7 @@ fn inline_into(src: &str, style: Style, link: Option<&str>, out: &mut Vec<Piece>
             '[' if link.is_none() => {
                 if let Some((label, target, used)) = link_at(rest) {
                     flush(out, plain_start, i);
-                    inline_into(label, style, Some(target), out);
+                    inline_into(label, style, Some(target), InlineOpts::default(), out);
                     i += used;
                     plain_start = i;
                     continue;
@@ -281,6 +286,26 @@ fn inline_into(src: &str, style: Style, link: Option<&str>, out: &mut Vec<Piece>
                     flush(out, plain_start, i);
                     push_piece(out, &rest[..n], style, Some(&rest[..n]));
                     i += n;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            '@' if opts.mentions && link.is_none() && !style.code && prev.is_none_or(char::is_whitespace) => {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                if end > 1 {
+                    flush(out, plain_start, i);
+                    push_piece(out, &rest[..end], Style { mention: true, ..style }, None);
+                    i += end;
+                    plain_start = i;
+                    continue;
+                }
+            }
+            '/' if opts.mentions && opts.leading_cmd && i == 0 && link.is_none() && !style.code => {
+                let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+                if end > 1 && !rest[1..end].contains('/') {
+                    flush(out, plain_start, i);
+                    push_piece(out, &rest[..end], Style { mention: true, ..style }, None);
+                    i += end;
                     plain_start = i;
                     continue;
                 }
@@ -301,7 +326,7 @@ fn inline_into(src: &str, style: Style, link: Option<&str>, out: &mut Vec<Piece>
                             (_, 2) => Style { bold: true, ..style },
                             _ => Style { bold: true, italic: true, ..style },
                         };
-                        inline_into(inner, next, link, out);
+                        inline_into(inner, next, link, InlineOpts { mentions: opts.mentions, leading_cmd: false }, out);
                         i += width + end + width;
                         plain_start = i;
                         continue;
@@ -345,10 +370,14 @@ fn link_at(s: &str) -> Option<(&str, &str, usize)> {
     Some((&s[1..close], target, close + 1 + 1 + end + 1))
 }
 
-fn parse_inline(src: &str) -> Vec<Piece> {
+fn parse_inline_opts(src: &str, opts: InlineOpts) -> Vec<Piece> {
     let mut out = Vec::new();
-    inline_into(src, Style::default(), None, &mut out);
+    inline_into(src, Style::default(), None, opts, &mut out);
     out
+}
+
+fn parse_inline(src: &str) -> Vec<Piece> {
+    parse_inline_opts(src, InlineOpts::default())
 }
 
 // ----- blocks -----
@@ -641,29 +670,47 @@ fn parse_blocks(text: &str) -> Vec<Block> {
 // ----- layout -----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Surface {
-    Stream,
-    Card,
-}
+pub(crate) enum Surface { Stream, Card, Prompt, Thought }
 
 impl Surface {
-    fn heading(self, level: usize) -> TypeRole {
-        match (self, level) {
-            (Self::Stream, 1) => TypeRole::Heading,
-            (Self::Stream, 2) | (Self::Card, 1) => TypeRole::Title,
-            _ => TypeRole::Prose,
+    pub(crate) fn body(self) -> TypeMetrics {
+        match self {
+            Self::Stream | Self::Card => TypeRole::Prose.metrics(),
+            Self::Prompt => TypeRole::Prompt.metrics(),
+            Self::Thought => TypeRole::Ui.metrics(),
         }
     }
+    fn base_role(self) -> Role { if self == Self::Thought { Role::Fg2 } else { Role::Fg1 } }
+    fn block_gap(self) -> f32 { if self == Self::Prompt { 6.0 } else { BLOCK_GAP } }
+    fn heading(self, level: usize) -> (TypeMetrics, FontWeight, bool) {
+        match (self, level) {
+            (Self::Stream, 1) => (TypeRole::Heading.metrics(), FontWeight::Semibold, true),
+            (Self::Stream, 2) | (Self::Card, 1) => (TypeRole::Title.metrics(), FontWeight::Semibold, true),
+            (Self::Card, 2) => (TypeRole::Prose.metrics(), FontWeight::Semibold, true),
+            (Self::Prompt, _) => (TypeRole::Prompt.metrics(), FontWeight::Semibold, false),
+            (Self::Thought, 1) => (TypeMetrics { size: 14.0, line_height: 20.0, mono: false }, FontWeight::Medium, false),
+            (Self::Thought, _) => (TypeRole::Ui.metrics(), FontWeight::Medium, false),
+            _ => (TypeRole::Prose.metrics(), FontWeight::Semibold, false),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum BlockKind { #[default] None, Item, Heading, OpenPara, Other }
+impl BlockKind {
+    fn of(b: &Block) -> Self { match b { Block::Item { .. } => Self::Item, Block::Heading(..) => Self::Heading, _ => Self::Other } }
 }
 
 struct Ctx<'a> {
     measurer: &'a dyn TextMeasurer,
     surface: Surface,
     out: ProseLayout,
+    block_spans: Vec<(f32, f32, Range<usize>)>,
 }
 
 impl Ctx<'_> {
     /// Lays out one line of inline markdown, wrapped to `width`. Returns its height.
+    #[allow(clippy::too_many_arguments)]
     fn inline(
         &mut self,
         src: &str,
@@ -673,8 +720,9 @@ impl Ctx<'_> {
         base: TypeMetrics,
         weight: FontWeight,
         role: Role,
+        leading_cmd: bool,
     ) -> f32 {
-        let pieces = parse_inline(src);
+        let pieces = parse_inline_opts(src, InlineOpts { mentions: self.surface == Surface::Prompt, leading_cmd });
         self.pieces(&pieces, x, y, width, base, weight, role)
     }
 
@@ -697,10 +745,10 @@ impl Ctx<'_> {
             .iter()
             .map(|p| TextRun {
                 text: &p.text,
-                metrics: if p.style.code { code_metrics } else { base },
-                weight: if p.style.bold && !p.style.code { FontWeight::Semibold } else { weight },
+                metrics: if p.style.code || p.style.mention { code_metrics } else { base },
+                weight: if p.style.bold && !p.style.code && !p.style.mention { FontWeight::Semibold } else { weight },
                 color: Color::rgb(0, 0, 0),
-                background: p.style.code.then_some(Color::rgb(0, 0, 0)),
+                background: (p.style.code || p.style.mention).then_some(Color::rgb(0, 0, 0)),
             })
             .collect();
         let owner = |ptr: usize| {
@@ -725,14 +773,15 @@ impl Ctx<'_> {
                     let piece = owner(m.run.text.as_ptr() as usize).map(|i| &pieces[i]);
                     let style = piece.map(|p| p.style).unwrap_or_default();
                     let link = piece.and_then(|p| p.link.clone());
+                    let pill = style.code || style.mention;
                     let span = Span {
                         text: m.run.text.to_owned(),
                         dx,
                         width: m.width,
-                        text_width: if style.code {
+                        text_width: if pill {
                             self.measurer.measure_width(m.run.text, m.run.metrics.size, true, FontWeight::Regular)
                         } else { m.width },
-                        trimmed_width: if style.code || (!style.strike && link.is_none()) {
+                        trimmed_width: if pill || (!style.strike && link.is_none()) {
                             m.width
                         } else {
                             self.measurer.measure_width(m.run.text.trim_end(), m.run.metrics.size, m.run.metrics.mono, m.run.weight)
@@ -741,7 +790,7 @@ impl Ctx<'_> {
                         mono: m.run.metrics.mono,
                         weight: m.run.weight,
                         style,
-                        role: if link.is_some() { Role::Accent } else { role },
+                        role: if link.is_some() { Role::Accent } else if self.surface == Surface::Thought && (style.bold || style.code) { Role::Fg1 } else { role },
                         link,
                     };
                     dx += m.width;
@@ -756,33 +805,38 @@ impl Ctx<'_> {
     }
 
     /// Lays out `blocks` from `y` and returns the bottom.
-    fn blocks(&mut self, blocks: &[Block], x: f32, mut y: f32, width: f32, role: Role) -> f32 {
-        let body = TypeRole::Prose.metrics();
-        let mut prev: Option<&Block> = None;
+    fn blocks(&mut self, blocks: &[Block], x: f32, y: f32, width: f32, role: Role) -> f32 {
+        self.blocks_from(blocks, x, y, width, role, BlockKind::None, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blocks_from(&mut self, blocks: &[Block], x: f32, mut y: f32, width: f32, role: Role, mut prev: BlockKind, spans: bool) -> f32 {
+        let body = self.surface.body();
+        let allow_cmd = prev == BlockKind::None && x == 0.0;
         for (index, block) in blocks.iter().enumerate() {
-            if let Some(p) = prev {
-                y += match (p, block) {
-                    (Block::Item { .. }, Block::Item { .. }) => ITEM_GAP,
-                    (_, Block::Heading(level, _)) => {
-                        if *level <= 2 { 18.0 } else { 14.0 }
-                    }
-                    (Block::Heading(..), _) => 6.0,
-                    _ => BLOCK_GAP,
-                };
-            }
-            prev = Some(block);
+            y += match (prev, block) {
+                (BlockKind::None, _) | (BlockKind::OpenPara, Block::Para(_)) => 0.0,
+                (BlockKind::Item, Block::Item { .. }) => ITEM_GAP,
+                (_, Block::Heading(level, _)) => if *level <= 2 { 18.0 } else { 14.0 },
+                (BlockKind::Heading, _) => 6.0,
+                _ => self.surface.block_gap(),
+            };
+            prev = BlockKind::of(block);
+            let block_top = y;
             let start = self.out.items.len();
             match block {
                 Block::Para(lines) => {
-                    for line in lines {
-                        y += self.inline(line, x, y, width, body, FontWeight::Regular, role);
+                    for (li, line) in lines.iter().enumerate() {
+                        let (lt, ls) = (y, self.out.items.len());
+                        y += self.inline(line, x, y, width, body, FontWeight::Regular, role, allow_cmd && index == 0 && li == 0);
+                        if spans { self.block_spans.push((lt, y, ls..self.out.items.len())); }
                     }
                 }
                 Block::Heading(level, text) => {
-                    let m = self.surface.heading(*level).metrics();
-                    let r = if *level == 6 { Role::Fg2 } else { role };
-                    y += self.inline(text, x, y, width, m, FontWeight::Semibold, r);
-                    if *level <= 2 {
+                    let (m, weight, draw_rule) = self.surface.heading(*level);
+                    let r = if self.surface == Surface::Thought { Role::Fg1 } else if *level == 6 { Role::Fg2 } else { role };
+                    y += self.inline(text, x, y, width, m, weight, r, false);
+                    if draw_rule {
                         y += 6.0;
                         self.out.items.push(Item::Fill {
                             rect: Rect::new(x, y, width, 1.0),
@@ -844,7 +898,7 @@ impl Ctx<'_> {
                     }
                     let text_role = if matches!(marker, Marker::Task(true)) { Role::Fg3 } else { role };
                     for line in lines {
-                        y += self.inline(line, text_x, y, text_w, body, FontWeight::Regular, text_role);
+                        y += self.inline(line, text_x, y, text_w, body, FontWeight::Regular, text_role, false);
                     }
                 }
                 Block::Quote(inner) => {
@@ -860,13 +914,7 @@ impl Ctx<'_> {
                 Block::Code { lang, lines } => {
                     let h = CODE_HEAD_H + CODE_PAD_Y + (lines.len().max(1) as f32) * CODE_LINE_H;
                     let language = lang_from_path(&format!("x.{lang}"));
-                    let segments = lines.iter().map(|line| {
-                        highlight_line(language, line).into_iter().filter_map(|span| {
-                            let text = line.get(span.start..span.end).filter(|text| !text.is_empty())?;
-                            let width = self.measurer.measure_width(text, TypeRole::Mono.metrics().size, true, FontWeight::Regular);
-                            Some(CodeSegment { text: text.to_owned(), width, kind: span.kind })
-                        }).collect()
-                    }).collect();
+                    let segments = lines.iter().map(|line| highlight_code_line(self.measurer, language, line)).collect();
                     self.out.items.push(Item::Code {
                         rect: Rect::new(x, y, width, h), lang: lang.clone(), source: lines.join("\n"), segments,
                     });
@@ -896,6 +944,7 @@ impl Ctx<'_> {
                     _ => SpanBreak::Block,
                 };
             }
+            if spans && !matches!(block, Block::Para(_)) { self.block_spans.push((block_top, y, start..self.out.items.len())); }
         }
         y
     }
@@ -935,7 +984,7 @@ impl Ctx<'_> {
         width: f32,
         role: Role,
     ) -> f32 {
-        let body = TypeRole::Prose.metrics();
+        let body = self.surface.body();
         let cols = header.len().max(1);
         let parsed: Vec<Vec<Vec<Piece>>> = std::iter::once(header)
             .chain(rows.iter().map(Vec::as_slice))
@@ -1120,15 +1169,19 @@ fn table_markdown(header: &[String], align: &[Align], rows: &[Vec<String>]) -> S
         .collect::<Vec<_>>().join("\n")
 }
 
+fn highlight_code_line(measurer: &dyn TextMeasurer, language: &str, line: &str) -> Vec<CodeSegment> {
+    highlight_line(language, line).into_iter().filter_map(|span| {
+        let text = line.get(span.start..span.end).filter(|text| !text.is_empty())?;
+        let width = measurer.measure_width(text, TypeRole::Mono.metrics().size, true, FontWeight::Regular);
+        Some(CodeSegment { text: text.to_owned(), width, kind: span.kind })
+    }).collect()
+}
+
 /// Lays out `text` at `width`.
-fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> ProseLayout {
+pub(crate) fn layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> ProseLayout {
     let blocks = parse_blocks(text);
-    let mut ctx = Ctx {
-        measurer,
-        surface,
-        out: ProseLayout::default(),
-    };
-    let bottom = ctx.blocks(&blocks, 0.0, 0.0, width, Role::Fg1);
+    let mut ctx = Ctx { measurer, surface, out: ProseLayout::default(), block_spans: Vec::new() };
+    let bottom = ctx.blocks(&blocks, 0.0, 0.0, width, surface.base_role());
     ctx.out.height = bottom.max(if blocks.is_empty() { 0.0 } else { 1.0 });
     ctx.out
 }
@@ -1165,8 +1218,8 @@ fn promote_layout(key: LayoutKey) -> Option<Rc<ProseLayout>> {
     })
 }
 
-pub(crate) fn keep_stream_layout(text: &str, width: f32, revision: u64) {
-    promote_layout(layout_key(text, width, revision, Surface::Stream));
+pub(crate) fn keep_stream_layout(text: &str, width: f32, revision: u64, surface: Surface) {
+    promote_layout(layout_key(text, width, revision, surface));
 }
 
 pub(crate) fn cached_layout(measurer: &dyn TextMeasurer, text: &str, width: f32, surface: Surface) -> Rc<ProseLayout> {
@@ -1200,7 +1253,7 @@ pub(crate) fn render(
     let layout = cached_layout(measurer, text, width, surface);
     paint(scene, pal, &layout, x, y);
     if let Some(alpha) = caret {
-        let line_height = TypeRole::Prose.metrics().line_height;
+        let line_height = surface.body().line_height;
         let (cx, cy, h) = layout
             .caret
             .unwrap_or((0.0, layout.height.max(1.0) - line_height, line_height));
@@ -1210,12 +1263,24 @@ pub(crate) fn render(
 }
 
 fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: f32, oy: f32) {
+    paint_items(scene, pal, &layout.items, &layout.tables, ox, oy, None);
+}
+
+fn paint_items(scene: &mut SceneBuilder, pal: &Palette2026, items: &[Item], tables: &[(Rect, String)], ox: f32, oy: f32, window: Option<(f32, f32)>) {
     let mono = TypeRole::Mono.metrics();
-    for (rect, source) in &layout.tables {
+    for (rect, source) in tables {
+        if let Some((t, b)) = window && (rect.bottom() < t || rect.y > b) { continue; }
         let z = scene.hit_count();
         scene.push_context(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), ContextKind::Table, source.as_str(), z);
     }
-    for item in &layout.items {
+    for item in items {
+        if let Some((t, b)) = window {
+            let (it, ib) = match item {
+                Item::Text { y, h, .. } => (*y, y + h),
+                Item::Fill { rect, .. } | Item::Stroke { rect, .. } | Item::Code { rect, .. } | Item::Check { rect, .. } => (rect.y, rect.bottom()),
+            };
+            if ib < t || it > b { continue; }
+        }
         match item {
             Item::Fill { rect, role, radius } => {
                 scene.fill_rect(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), role.color(pal), *radius);
@@ -1244,7 +1309,16 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                 for span in spans {
                     let sx = lx + span.dx;
                     let color = span.role.color(pal);
-                    let (offset, ink, weight) = if span.style.code {
+                    let (offset, ink, weight) = if span.style.mention {
+                        let bh = 20.0_f32.min(*h);
+                        let pill_r = Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh);
+                        scene.fill_rect(pill_r, pal.sel, R_CHIP - 2.0);
+                        if let Some(rest) = span.text.strip_prefix('@') && rest != "diff" {
+                            let target = rest.split(":L").next().unwrap_or(rest);
+                            if !target.is_empty() { hit(scene, pill_r, "topbar:changes", target.to_owned()); }
+                        }
+                        (CODE_INSET, pal.fg1, FontWeight::Regular)
+                    } else if span.style.code {
                         let bh = (span.size + 6.0).min(*h);
                         scene.fill_rect(Rect::new(sx, ly + (h - bh) * 0.5, span.width, bh), Role::CodeBg.color(pal), R_CHIP - 2.0);
                         (CODE_INSET, pal.fg1, FontWeight::Regular)
@@ -1253,7 +1327,7 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                     };
                     let metrics = TypeMetrics { size: span.size, line_height: *h, mono: span.mono };
                     scene.selectable_text(Rect::new(sx + offset, ly, 0.0, *h), &span.text, ink,
-                        &LayoutWidth(span.text_width), metrics, weight, span.style.italic && !span.style.code, None);
+                        &LayoutWidth(span.text_width), metrics, weight, span.style.italic && !span.style.code && !span.style.mention, None);
                     let text_w = span.trimmed_width;
                     if span.style.strike {
                         let sy = ly + h * 0.5 + 0.5;
@@ -1281,7 +1355,12 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                 scene.icon(IconId::Copy, Rect::new(copy.x + 5.0, copy.y + 3.0, 14.0, 14.0), pal.fg3, ICON_STROKE);
                 hit(scene, copy, "prose:copy_code", source.as_str());
                 scene.push_clip(Rect::new(card.x + 1.0, card.y + CODE_HEAD_H, card.w - 2.0, card.h - CODE_HEAD_H - 1.0));
-                for (idx, line) in segments.iter().enumerate() {
+                let (lo, hi) = if let Some((t, b)) = window {
+                    let lo = ((t - rect.y - CODE_HEAD_H) / CODE_LINE_H).floor().max(0.0) as usize;
+                    let hi = ((b - rect.y - CODE_HEAD_H) / CODE_LINE_H).ceil().max(0.0) as usize;
+                    (lo.min(segments.len()), hi.min(segments.len()))
+                } else { (0, segments.len()) };
+                for (idx, line) in segments.iter().enumerate().take(hi).skip(lo) {
                     let ly = card.y + CODE_HEAD_H + (idx as f32) * CODE_LINE_H;
                     let mut tx = card.x + 12.0;
                     let start = scene.selectable_len();
@@ -1298,6 +1377,232 @@ fn paint(scene: &mut SceneBuilder, pal: &Palette2026, layout: &ProseLayout, ox: 
                 scene.pop_clip();
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProseClip { pub height: f32, pub hidden_lines: usize }
+
+fn clip_metrics(layout: &ProseLayout, surface: Surface, max_lines: Option<usize>) -> ProseClip {
+    let Some(max) = max_lines else { return ProseClip { height: layout.height, hidden_lines: 0 }; };
+    let (base_h, cap_h) = (surface.body().line_height, max as f32 * surface.body().line_height);
+    if layout.height <= cap_h + 1.5 * base_h { return ProseClip { height: layout.height, hidden_lines: 0 }; }
+    let mut best = 0.0_f32;
+    for item in &layout.items {
+        match item {
+            Item::Text { y, h, .. } if y + h <= cap_h + 0.5 => best = best.max(y + h),
+            Item::Code { rect, .. } | Item::Fill { rect, .. } | Item::Stroke { rect, .. } | Item::Check { rect, .. } if rect.bottom() <= cap_h + 0.5 => best = best.max(rect.bottom()),
+            Item::Code { rect, segments, .. } if rect.y + CODE_HEAD_H < cap_h => {
+                let vis = ((cap_h - rect.y - CODE_HEAD_H) / CODE_LINE_H).floor().max(0.0) as usize;
+                best = best.max(rect.y + CODE_HEAD_H + vis.min(segments.len()) as f32 * CODE_LINE_H);
+            }
+            _ => {}
+        }
+    }
+    let height = if best > 0.0 { best } else { cap_h.min(layout.height) };
+    ProseClip { height, hidden_lines: ((layout.height - height) / base_h).ceil().max(1.0) as usize }
+}
+pub(crate) fn measure_clipped(m: &dyn TextMeasurer, text: &str, w: f32, s: Surface, max: Option<usize>) -> ProseClip {
+    clip_metrics(&cached_layout(m, text, w, s), s, max)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_clipped(scene: &mut SceneBuilder, pal: &Palette2026, m: &dyn TextMeasurer, text: &str, x: f32, y: f32, w: f32, s: Surface, max: Option<usize>) -> ProseClip {
+    let layout = cached_layout(m, text, w, s);
+    let clip = clip_metrics(&layout, s, max);
+    if clip.hidden_lines > 0 {
+        scene.push_clip(Rect::new(x, y, w, clip.height));
+        paint_items(scene, pal, &layout.items, &layout.tables, x, y, Some((0.0, clip.height)));
+        scene.pop_clip();
+    } else { paint(scene, pal, &layout, x, y); }
+    clip
+}
+
+const STREAM_CODE_CHUNK: usize = 64;
+
+#[derive(Clone, Debug, PartialEq)]
+struct OpenFence { fence: String, language: String, item: usize, block: usize, lines: usize, src_len: usize }
+
+/// Incremental streaming Markdown layout cache. Freezes committed blocks at blank lines outside
+/// fences and every 64 lines inside unclosed code fences, with O(log B + viewport) windowed paint.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ProseStreamCache {
+    width_bits: u32, measurer_rev: u64, surface: Option<Surface>,
+    committed_bytes: usize, total_bytes: usize, committed_hash: u64, tail_hash: u64,
+    committed_h: f32, committed_kind: BlockKind, committed_last_text: Option<usize>,
+    committed_items: Vec<Item>, committed_tables: Vec<(Rect, String)>, committed_blocks: Vec<(f32, f32, Range<usize>)>,
+    open_fence: Option<OpenFence>,
+    tail_items: Vec<Item>, tail_tables: Vec<(Rect, String)>, tail_blocks: Vec<(f32, f32, Range<usize>)>,
+    pub(crate) height: f32,
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 { let mut h = DefaultHasher::new(); bytes.hash(&mut h); h.finish() }
+fn is_closing_fence(line: &str, fence: &str) -> bool {
+    let t = line.trim_start();
+    t.starts_with(fence) && t.trim_start_matches(fence.chars().next().unwrap_or('`')).trim().is_empty()
+}
+
+impl ProseStreamCache {
+    fn patch_item_break(&mut self, next: Option<&Block>) {
+        if matches!(self.committed_kind, BlockKind::Item | BlockKind::OpenPara)
+            && let Some(Item::Text { after, .. }) = self.committed_last_text.and_then(|i| self.committed_items.get_mut(i))
+        {
+            let cont = (self.committed_kind == BlockKind::Item && matches!(next, Some(Block::Item { .. })))
+                || (self.committed_kind == BlockKind::OpenPara && matches!(next, Some(Block::Para(_))));
+            *after = if cont { SpanBreak::Line } else { SpanBreak::Block };
+        }
+    }
+
+    fn commit_blocks(&mut self, chunk: &str, width: f32, surface: Surface, measurer: &dyn TextMeasurer) {
+        let blocks = parse_blocks(chunk);
+        if blocks.is_empty() { return; }
+        self.patch_item_break(blocks.first());
+        let base = self.committed_items.len();
+        let mut ctx = Ctx { measurer, surface, out: ProseLayout::default(), block_spans: Vec::new() };
+        self.committed_h = ctx.blocks_from(&blocks, 0.0, self.committed_h, width, surface.base_role(), self.committed_kind, true);
+        self.committed_kind = blocks.last().map_or(self.committed_kind, BlockKind::of);
+        self.committed_items.extend(ctx.out.items);
+        self.committed_tables.extend(ctx.out.tables);
+        self.committed_blocks.extend(ctx.block_spans.into_iter().map(|(t, b, r)| (t, b, (base + r.start)..(base + r.end))));
+        self.committed_last_text = self.committed_items.iter().rposition(|it| matches!(it, Item::Text { .. }));
+    }
+
+    fn append_code(&mut self, lines: &[&str], measurer: &dyn TextMeasurer, commit: bool) {
+        let Some(f) = self.open_fence.as_mut() else { return };
+        let Some(Item::Code { rect, source, segments, .. }) = self.committed_items.get_mut(f.item) else { return };
+        for raw in lines {
+            let line = raw.replace('\t', "    ");
+            if !segments.is_empty() { source.push('\n'); }
+            source.push_str(&line);
+            segments.push(highlight_code_line(measurer, &f.language, &line));
+        }
+        rect.h = CODE_HEAD_H + CODE_PAD_Y + (segments.len().max(1) as f32) * CODE_LINE_H;
+        let bot = rect.bottom();
+        if let Some(span) = self.committed_blocks.get_mut(f.block) { span.1 = bot; }
+        if commit { f.lines = segments.len(); f.src_len = source.len(); self.committed_h = bot; }
+        self.height = bot.max(1.0);
+    }
+
+    fn finish_open_fence(&mut self, text: &str, lines: &[(&str, usize)], measurer: &dyn TextMeasurer) {
+        let n = (lines.len() / STREAM_CODE_CHUNK) * STREAM_CODE_CHUNK;
+        if n > 0 {
+            let ls: Vec<&str> = lines[..n].iter().map(|(l, _)| *l).collect();
+            self.append_code(&ls, measurer, true);
+            self.committed_bytes += lines[n - 1].1;
+        }
+        let rem: Vec<&str> = text[self.committed_bytes..].split('\n').map(|l| l.trim_end_matches('\r')).collect();
+        self.append_code(&rem, measurer, false);
+        self.tail_items.clear(); self.tail_tables.clear(); self.tail_blocks.clear();
+        self.finish_hashes(text.as_bytes());
+    }
+
+    fn finish_hashes(&mut self, bytes: &[u8]) {
+        self.total_bytes = bytes.len();
+        self.committed_hash = crate::stream::sample_hash(&bytes[..self.committed_bytes]);
+        self.tail_hash = hash_bytes(&bytes[self.committed_bytes..]);
+    }
+
+    pub(crate) fn update(&mut self, text: &str, width: f32, surface: Surface, measurer: &dyn TextMeasurer) {
+        let (w_bits, m_rev, bytes) = (width.to_bits(), measurer.measurement_revision(), text.as_bytes());
+        let ok = self.width_bits == w_bits && self.measurer_rev == m_rev && self.surface == Some(surface)
+            && self.committed_bytes <= bytes.len() && text.is_char_boundary(self.committed_bytes)
+            && crate::stream::sample_hash(&bytes[..self.committed_bytes]) == self.committed_hash;
+        if ok && self.total_bytes == bytes.len() && hash_bytes(&bytes[self.committed_bytes..]) == self.tail_hash { return; }
+        if !ok || bytes.len() < self.total_bytes {
+            *self = Self { width_bits: w_bits, measurer_rev: m_rev, surface: Some(surface), ..Self::default() };
+        }
+        if let Some(f) = self.open_fence.as_ref() && let Some(Item::Code { source, segments, .. }) = self.committed_items.get_mut(f.item) {
+            segments.truncate(f.lines); source.truncate(f.src_len);
+        }
+        if let Some(fence) = self.open_fence.as_ref().map(|f| f.fence.clone()) {
+            let (tail, mut pos, mut lines, mut closed) = (&text[self.committed_bytes..], 0, Vec::new(), None);
+            while pos < tail.len() {
+                let nl = tail[pos..].find('\n');
+                let (end, next) = nl.map_or((tail.len(), tail.len()), |o| (pos + o, pos + o + 1));
+                let line = tail[pos..end].trim_end_matches('\r');
+                if is_closing_fence(line, &fence) { closed = Some(next); break; }
+                if nl.is_some() { lines.push((line, next)); }
+                pos = next;
+            }
+            if let Some(next) = closed {
+                let ls: Vec<&str> = lines.iter().map(|(l, _)| *l).collect();
+                self.append_code(&ls, measurer, true);
+                self.committed_bytes += next; self.open_fence = None;
+            } else { self.finish_open_fence(text, &lines, measurer); return; }
+        }
+        let tail = &text[self.committed_bytes..];
+        let (mut pos, mut fence, mut f_lines, mut blank_end, mut non_blank) = (0, None::<(String, String, usize)>, Vec::new(), 0, false);
+        let (mut para_end, mut plain_ok) = (0, self.committed_kind != BlockKind::Item);
+        while pos < tail.len() {
+            let nl = tail[pos..].find('\n');
+            let (end, next) = nl.map_or((tail.len(), tail.len()), |o| (pos + o, pos + o + 1));
+            let line = tail[pos..end].trim_end_matches('\r');
+            if let Some((ref f, _, _)) = fence {
+                if is_closing_fence(line, f) { fence = None; f_lines.clear(); } else if nl.is_some() { f_lines.push((line, next)); }
+            } else if let Some((f, lang)) = opening_fence(line) {
+                non_blank = true; plain_ok = false;
+                if nl.is_some() { fence = Some((f, lang.to_owned(), pos)); f_lines.clear(); }
+            } else if line.trim().is_empty() {
+                if nl.is_some() && (non_blank || self.committed_kind == BlockKind::OpenPara) { blank_end = next; }
+                plain_ok = false;
+            } else {
+                non_blank = true;
+                if plain_ok && nl.is_some() && !line.contains('|') && heading(line).is_none() && !is_rule(line) && !line.trim_start().starts_with('>') && list_item(line).is_none() {
+                    para_end = next;
+                } else { plain_ok = false; }
+            }
+            pos = next;
+        }
+        if let Some((f, lang, start)) = fence && f_lines.len() >= STREAM_CODE_CHUNK {
+            if start > 0 { self.commit_blocks(&tail[..start], width, surface, measurer); }
+            let gap = match self.committed_kind { BlockKind::None => 0.0, BlockKind::Heading => 6.0, _ => surface.block_gap() };
+            let y_top = self.committed_h + gap;
+            let (item, block) = (self.committed_items.len(), self.committed_blocks.len());
+            self.committed_items.push(Item::Code { rect: Rect::new(0.0, y_top, width, CODE_HEAD_H + CODE_PAD_Y + CODE_LINE_H), lang: lang.clone(), source: String::new(), segments: Vec::new() });
+            self.committed_blocks.push((y_top, y_top, item..(item + 1)));
+            self.committed_kind = BlockKind::Other; self.committed_last_text = None;
+            self.open_fence = Some(OpenFence { fence: f, language: lang_from_path(&format!("x.{lang}")).to_owned(), item, block, lines: 0, src_len: 0 });
+            self.finish_open_fence(text, &f_lines, measurer);
+            return;
+        }
+        if blank_end > 0 {
+            self.commit_blocks(&tail[..blank_end], width, surface, measurer);
+            if self.committed_kind == BlockKind::OpenPara { self.patch_item_break(None); self.committed_kind = BlockKind::Other; }
+            self.committed_bytes += blank_end;
+        } else if para_end > 0 {
+            self.commit_blocks(&tail[..para_end], width, surface, measurer);
+            self.committed_kind = BlockKind::OpenPara;
+            self.committed_bytes += para_end;
+        }
+        let tail_blocks = parse_blocks(&text[self.committed_bytes..]);
+        self.patch_item_break(tail_blocks.first());
+        let mut ctx = Ctx { measurer, surface, out: ProseLayout::default(), block_spans: Vec::new() };
+        let bot = ctx.blocks_from(&tail_blocks, 0.0, self.committed_h, width, surface.base_role(), self.committed_kind, true);
+        self.tail_items = ctx.out.items; self.tail_tables = ctx.out.tables; self.tail_blocks = ctx.block_spans;
+        self.height = bot.max(if self.committed_items.is_empty() && tail_blocks.is_empty() { 0.0 } else { 1.0 });
+        self.finish_hashes(bytes);
+    }
+
+    pub(crate) fn paint_window(&self, scene: &mut SceneBuilder, pal: &Palette2026, ox: f32, oy: f32, offset_px: f32, view_h: f32) {
+        let win = (offset_px, offset_px + view_h);
+        for (items, tables, blocks) in [(&self.committed_items, &self.committed_tables, &self.committed_blocks), (&self.tail_items, &self.tail_tables, &self.tail_blocks)] {
+            for (rect, source) in tables {
+                if rect.bottom() >= win.0 && rect.y <= win.1 {
+                    let z = scene.hit_count();
+                    scene.push_context(Rect::new(rect.x + ox, rect.y + oy, rect.w, rect.h), ContextKind::Table, source.as_str(), z);
+                }
+            }
+            let first = blocks.partition_point(|b| b.1 < win.0);
+            for (top, _, range) in &blocks[first..] {
+                if *top > win.1 { break; }
+                paint_items(scene, pal, &items[range.clone()], &[], ox, oy, Some(win));
+            }
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn to_layout(&self) -> ProseLayout {
+        let (mut items, mut tables) = (self.committed_items.clone(), self.committed_tables.clone());
+        items.extend(self.tail_items.iter().cloned()); tables.extend(self.tail_tables.iter().cloned());
+        ProseLayout { height: self.height, items, caret: None, tables }
     }
 }
 
@@ -1342,7 +1647,7 @@ mod tests {
     }
 
     fn st(bold: bool, italic: bool, strike: bool, code: bool) -> Style {
-        Style { bold, italic, strike, code }
+        Style { bold, italic, strike, code, mention: false }
     }
 
     #[test]

@@ -74,7 +74,7 @@ pub(crate) struct TurnInspector {
     generation: u32,
     pending: Option<Request>,
     queued_raw: VecDeque<i64>,
-    pub(crate) thought_wraps: RefCell<HashMap<i64, crate::stream::ThoughtWrapCache>>,
+    pub(crate) thought_wraps: RefCell<HashMap<i64, crate::prose::ProseStreamCache>>,
 }
 
 #[derive(Serialize)]

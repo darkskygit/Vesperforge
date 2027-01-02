@@ -336,45 +336,16 @@ impl Draw<'_> {
         let (x, mut y, w) = (rect.x, rect.y, rect.w);
         match content {
             Content::Thought(text) => {
-                let tm = TypeRole::Ui.metrics();
-                let line_h = tm.line_height;
                 let mut wraps = self.ui.thought_wraps.borrow_mut();
                 let cache = wraps.entry(*id).or_default();
-                cache.update(text, w.max(120.0), tm, self.measure);
-                let total_lines = cache.lines.len();
-                let total_h = total_lines as f32 * line_h;
+                cache.update(text, w.max(120.0), crate::prose::Surface::Thought, self.measure);
+                let total_h = cache.height;
                 let overscan = 240.0;
-                let window = Rect::new(
-                    self.bounds.x,
-                    self.bounds.y - overscan,
-                    self.bounds.w,
-                    self.bounds.h + overscan * 2.0,
-                );
+                let window = Rect::new(self.bounds.x, self.bounds.y - overscan, self.bounds.w, self.bounds.h + overscan * 2.0);
                 let view = window.intersect(Rect::new(x, y, w, total_h));
-                if view.h > 0.0 && total_lines > 0 {
-                    let first = ((view.y - y) / line_h).floor().max(0.0) as usize;
-                    let last = ((view.bottom() - y) / line_h).ceil().max(0.0).min(total_lines as f32) as usize;
+                if view.h > 0.0 && total_h > 0.0 {
                     let start = self.scene.selectable_len();
-                    for i in first..last {
-                        let line_str = text.get(cache.lines[i].clone()).unwrap_or("");
-                        let ly = y + i as f32 * line_h;
-                        let line_start = self.scene.selectable_len();
-                        let line_w = cache.widths.get(i).copied().unwrap_or(0.0);
-                        let fixed = crate::stream::FixedWidthMeasurer(line_w);
-                        self.scene.selectable_text(
-                            Rect::new(x, ly, 0.0, line_h),
-                            line_str,
-                            self.pal.fg2,
-                            &fixed,
-                            tm,
-                            FontWeight::Regular,
-                            false,
-                            None,
-                        );
-                        if let Some(br) = cache.breaks.get(i) {
-                            self.scene.selectable_break(line_start, br.clone());
-                        }
-                    }
+                    cache.paint_window(self.scene, self.pal, x, y, (view.y - y).max(0.0), view.h);
                     self.scene.selectable_break(start, SpanBreak::Block);
                 }
                 y += total_h;
@@ -555,8 +526,12 @@ pub(crate) fn render(
     let x = bounds.x + 17.0;
     let w = (bounds.w - 34.0).max(0.0);
     let top = bounds.y + 12.0 - ui.scroll;
-    let (mut y, hidden) =
-        if fits_title { (top, 0) } else { d.wrapped(top, &prompt, x, w, if ui.prompt_open { usize::MAX } else { 3 }, pal.fg1) };
+    let (mut y, hidden) = if fits_title {
+        (top, 0)
+    } else {
+        let clip = crate::prose::render_clipped(d.scene, pal, measure, &prompt, x, top, w, crate::prose::Surface::Prompt, (!ui.prompt_open).then_some(3));
+        (top + clip.height, clip.hidden_lines)
+    };
     if hidden > 0 {
         d.action(Rect::new(x, y, w, row_h), &format!("+{}", crate::tokens::counted(hidden, "line")), "detail:prompt", "");
         y += row_h;

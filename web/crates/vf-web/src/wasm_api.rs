@@ -473,19 +473,10 @@ impl WasmClient {
             .is_ok_and(|patch| self.app.ingest_global_plugin_patch(patch))
     }
 
-    pub fn ingest_peek_event_json(&mut self, session_uid: &str, raw: &str) -> Result<bool, JsValue> {
+    pub fn ingest_peek_event_json(&mut self, session_uid: &str, raw: &str) -> Result<u32, JsValue> {
         let env: Envelope = serde_json::from_str(raw)
             .map_err(|err| JsValue::from_str(&format!("invalid member event: {err}")))?;
-        if self.app.active_member_peek() != Some(session_uid)
-            || env.addr.session != session_uid || env.addr.branch != "main"
-        {
-            return Ok(false);
-        }
-        let Some(state) = self.app.peek_stream.as_mut().filter(|state| state.matches_session(session_uid)) else {
-            return Ok(false);
-        };
-        state.apply_server_event(vf_harness_proto::events::ServerEventEnvelope { seq: env.seq.unwrap_or(0), event: env.ev });
-        Ok(true)
+        Ok(self.app.ingest_peek_event(session_uid, env))
     }
 
     pub fn clear_peek_stream(&mut self) {

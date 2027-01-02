@@ -2627,3 +2627,122 @@ fn global_plugins_stream_connects_delivers_patches_reconnects_and_closes_on_sess
     ));
     transport.shutdown();
 }
+
+#[test]
+fn branch_gap_event_reloads_main_branch_and_team_lead_snapshots() {
+    let (base_url, harness) = spawn_loopback_harness(false);
+    harness.lock().unwrap().nodes.push(serde_json::from_value(json!({
+        "id": 1, "session_uid": "sess-1", "kind": "user", "body": "seed", "created_ms": 1
+    })).expect("seed node"));
+    let (tx, rx) = mpsc::channel();
+    let mut transport = LiveTransport::new(
+        base_url,
+        None,
+        None,
+        Arc::new(move |ev| {
+            let _ = tx.send(ev);
+        }),
+    );
+    let mut app = VfWebApp::new(ThemeMode::Light, false);
+
+    // 1. MainBranch: parent gap NodeCommitted triggers branch snapshot reload.
+    transport.load_branch_snapshot(&mut app, "sess-1", "main", super::fetch::AfterLoad::Nothing);
+    pump_until(&rx, &mut transport, &mut app, |app, _| {
+        app.state.session.as_ref().is_some_and(|s| s.uid == "sess-1")
+            && app.state.connection == ConnectionStatus::Connected
+            && harness.lock().unwrap().sse_connects >= 1
+    });
+    let main_gets_before = harness
+        .lock()
+        .unwrap()
+        .request_auth_headers
+        .iter()
+        .filter(|(p, _)| p == "/v1/sessions/sess-1/branches/main")
+        .count();
+    let main_gap = serde_json::to_string(&Envelope {
+        seq: Some(99),
+        run: None,
+        addr: vf_harness_proto::tree::SessionAddr { session: "sess-1".to_owned(), branch: "main".to_owned() },
+        ev: vf_harness_proto::events::ServerEvent::NodeCommitted {
+            session_uid: "sess-1".to_owned(),
+            branch_id: "main".to_owned(),
+            node: serde_json::from_value(json!({
+                "id": 500, "session_uid": "sess-1", "parent_id": 499,
+                "kind": "assistant", "body": "after gap", "created_ms": 500
+            })).expect("gap node"),
+        },
+    }).expect("main gap json");
+    let chunk = sse_chunk(&format!("id: 99\ndata: {main_gap}\n\n"));
+    for mut sub in harness
+        .lock()
+        .unwrap()
+        .subscribers
+        .iter()
+        .filter_map(|s| s.try_clone().ok())
+    {
+        let _ = sub.write_all(chunk.as_bytes());
+        let _ = sub.flush();
+    }
+    pump_until(&rx, &mut transport, &mut app, |_, _| {
+        harness
+            .lock()
+            .unwrap()
+            .request_auth_headers
+            .iter()
+            .filter(|(p, _)| p == "/v1/sessions/sess-1/branches/main")
+            .count()
+            > main_gets_before
+    });
+
+    // 2. TeamLead: parent gap NodeCommitted triggers team + lead snapshot reload.
+    let sse_before_team = harness.lock().unwrap().sse_connects;
+    transport.load_team_snapshot(&mut app, 7, false);
+    pump_until(&rx, &mut transport, &mut app, |app, _| {
+        app.active_team_id() == Some(7)
+            && harness.lock().unwrap().sse_connects >= sse_before_team + 2
+    });
+    let lead_uid = app.team.as_ref().expect("team").snapshot.lead.clone();
+    let lead_path = format!("/v1/sessions/{lead_uid}/branches/main");
+    let lead_gets_before = harness
+        .lock()
+        .unwrap()
+        .request_auth_headers
+        .iter()
+        .filter(|(p, _)| p == &lead_path)
+        .count();
+    let team_gap = serde_json::to_string(&Envelope {
+        seq: Some(100),
+        run: None,
+        addr: vf_harness_proto::tree::SessionAddr { session: lead_uid.clone(), branch: "main".to_owned() },
+        ev: vf_harness_proto::events::ServerEvent::NodeCommitted {
+            session_uid: lead_uid.clone(),
+            branch_id: "main".to_owned(),
+            node: serde_json::from_value(json!({
+                "id": 600, "session_uid": lead_uid, "parent_id": 599,
+                "kind": "assistant", "body": "lead after gap", "created_ms": 600
+            })).expect("lead gap node"),
+        },
+    }).expect("team gap json");
+    let lead_chunk = sse_chunk(&format!("id: 100\ndata: {team_gap}\n\n"));
+    for mut sub in harness
+        .lock()
+        .unwrap()
+        .subscribers
+        .iter()
+        .filter_map(|s| s.try_clone().ok())
+    {
+        let _ = sub.write_all(lead_chunk.as_bytes());
+        let _ = sub.flush();
+    }
+    pump_until(&rx, &mut transport, &mut app, |_, _| {
+        harness
+            .lock()
+            .unwrap()
+            .request_auth_headers
+            .iter()
+            .filter(|(p, _)| p == &lead_path)
+            .count()
+            > lead_gets_before
+    });
+    transport.shutdown();
+}

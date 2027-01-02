@@ -2857,8 +2857,22 @@ function connectStream(target, url, after, onEvent, onOpen, lifetime) {
   };
   void start();
 }
-const EVENT_NEEDS_RENDER = 1, EVENT_REFRESH_DIFF = 1 << 1, EVENT_SURFACE_DOC_PATCH = 1 << 2;
+const EVENT_NEEDS_RENDER = 1, EVENT_REFRESH_DIFF = 1 << 1, EVENT_SURFACE_DOC_PATCH = 1 << 2, EVENT_RESYNC_BRANCH = 1 << 3;
 const TEAM_EVENT_NEEDS_SNAPSHOT = 1 << 1;
+let leadRefreshInFlight = false;
+async function refreshTeamLeadSnapshot(teamId, lead, generation) {
+  if (leadRefreshInFlight || !isCurrentTeam(teamId, generation, lead)) return false;
+  leadRefreshInFlight = true;
+  try {
+    const { ok, status, text } = await readHttpText(branchPath(lead, "main"), { signal: leadController?.signal });
+    if (!isCurrentTeam(teamId, generation, lead)) return false;
+    if (status === 401) { requireSignIn(generation); return false; }
+    if (!ok) return false;
+    client.load_team_lead_json(lead, text);
+    scheduleRender();
+    return true;
+  } catch { return false; } finally { leadRefreshInFlight = false; }
+}
 function connectGlobalEventStream() {
   connectStream({ global: true }, "/v1/plugins/events", 0, (data) => { if (client.ingest_plugin_patch_json(data)) scheduleRender(); }, () => dispatchAndExecute({ type: "event_stream_opened" }));
 }
@@ -2881,6 +2895,8 @@ function connectTeamEventStream(teamId) {
 function connectEventStream(sessionUid, branchId, minAfter = 0) {
   const after = Number(client.last_seq()) || minAfter;
   const team = Number(client.active_team_id()), target = team ? { team } : { session: sessionUid, branch: branchId };
+  const generation = addressGeneration;
+  let opened = false;
   if (team) leadController = new AbortController();
   connectStream(target, `${branchPath(sessionUid, branchId)}/events?after=${after}`, after, (data) => {
     const flags = client.ingest_event_json(data);
@@ -2894,8 +2910,15 @@ function connectEventStream(sessionUid, branchId, minAfter = 0) {
       }
     }
     if (!team && (flags & EVENT_REFRESH_DIFF)) void refreshSessionDiff(sessionUid);
+    if (flags & EVENT_RESYNC_BRANCH) {
+      if (team) void refreshTeamLeadSnapshot(team, sessionUid, generation);
+      else void loadBranchSnapshot(sessionUid, branchId);
+    }
     if (flags & EVENT_NEEDS_RENDER) scheduleRender();
-  }, team ? undefined : () => dispatchAndExecute({ type: "event_stream_opened" }), team ? leadController : undefined);
+  }, () => {
+    if (team) { if (opened) void refreshTeamLeadSnapshot(team, sessionUid, generation); opened = true; }
+    else dispatchAndExecute({ type: "event_stream_opened" });
+  }, team ? leadController : undefined);
 }
 async function syncMemberPeek() {
   const uid = leadController && !addressLoad ? client.active_peek_session_uid() ?? null : null;
@@ -2915,9 +2938,22 @@ async function syncMemberPeek() {
     if (!ok) return;
     const after = client.load_peek_stream_json(uid, text);
     settled = true; scheduleRender();
+    let peekOpened = false, peekRefreshInFlight = false;
+    const refreshPeek = async () => {
+      if (peekRefreshInFlight) return;
+      peekRefreshInFlight = true;
+      try {
+        const res = await readHttpText(path, { signal: controller.signal });
+        if (!current()) return;
+        if (res.status === 401) { requireSignIn(generation); return; }
+        if (res.ok) { client.load_peek_stream_json(uid, res.text); scheduleRender(); }
+      } catch {} finally { peekRefreshInFlight = false; }
+    };
     connectStream({ team }, `${path}/events?after=${after}`, after, (data) => {
-      if (current() && client.ingest_peek_event_json(uid, data)) scheduleRender();
-    }, undefined, controller);
+      const flags = current() ? client.ingest_peek_event_json(uid, data) : 0;
+      if (flags & EVENT_NEEDS_RENDER) scheduleRender();
+      if (flags & EVENT_RESYNC_BRANCH) void refreshPeek();
+    }, () => { if (peekOpened && current()) void refreshPeek(); peekOpened = true; }, controller);
   } catch (err) {
     if (current()) console.error("Could not follow member activity", err);
   } finally { if (!settled && peekController === controller) peekController = peekSession = null; }
@@ -2989,9 +3025,11 @@ async function loadTeamSnapshot(teamId, keepStream = false) {
   const snap = await readAddressSnapshot(teamPath(teamId), target, generation, load.signal, current,
     (snap) => snap?.team === teamId && typeof snap.lead === "string" && (!lead || snap.lead === lead),
     (raw) => { if (keepStream) client.load_team_snapshot_json(raw); else teamRaw = raw; });
-  const ready = snap && (keepStream || await readAddressSnapshot(branchPath(snap.lead, "main"),
-    target, generation, load.signal, current, (path) => path?.addr?.session === snap.lead && path?.addr?.branch === "main",
-    (raw) => { client.load_team_snapshot_json(teamRaw); client.load_team_lead_json(snap.lead, raw); }));
+  const ready = snap && (keepStream
+    ? (await refreshTeamLeadSnapshot(teamId, snap.lead, generation), true)
+    : await readAddressSnapshot(branchPath(snap.lead, "main"),
+      target, generation, load.signal, current, (path) => path?.addr?.session === snap.lead && path?.addr?.branch === "main",
+      (raw) => { client.load_team_snapshot_json(teamRaw); client.load_team_lead_json(snap.lead, raw); }));
   if (!keepStream && addressLoad === load) addressLoad = null;
   if (!ready || generation !== addressGeneration) return false;
   if (!keepStream) {

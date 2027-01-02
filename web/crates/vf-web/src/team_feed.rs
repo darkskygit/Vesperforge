@@ -2,7 +2,7 @@ use crate::ui::button::{button, ButtonHit, ButtonKind, ButtonSize};
 use vf_gpui::layout::Rect;
 use vf_gpui::scene::{FontWeight, ICON_STROKE, IconId, SceneBuilder, TextAlign};
 use vf_gpui::selection::SpanBreak;
-use vf_gpui::text::{TextMeasurer, wrap_text_lines_with_breaks};
+use vf_gpui::text::TextMeasurer;
 
 use crate::app::team::{TeamMainEntry, TeamState};
 use crate::bridge::team::MemberShape;
@@ -179,7 +179,7 @@ pub(crate) fn render(
     if let Some((brief, files)) = pending_brief {
         let pending_files: Vec<StreamAttachment> = files.iter().map(crate::bridge::stream_attachment).collect();
         scene.set_selectable_owner(i64::MIN, 0);
-        y = human_post(scene, pal, measure, x, y, width, brief, &[], "", narrow, &pending_files, "post:0");
+        y = human_post(scene, pal, measure, x, y, width, brief, &[], "", narrow, fold, &pending_files, "post:0");
         has_content = true;
     }
     let mut previous: Option<&TeamPostView> = None;
@@ -234,8 +234,7 @@ pub(crate) fn render(
                     y,
                     width,
                     narrow,
-                    fold.coarse_pointer,
-                    fold.prompt_menu,
+                    fold,
                     grouped,
                     now_ms,
                     reduced_motion,
@@ -368,8 +367,7 @@ pub(crate) fn render(
             y + if has_content { TURN_GAP_Y } else { 0.0 },
             width,
             narrow,
-            fold.coarse_pointer,
-            fold.prompt_menu,
+            fold,
             false,
             now_ms,
             reduced_motion,
@@ -443,13 +441,13 @@ fn render_post(
     y: f32,
     width: f32,
     narrow: bool,
-    coarse: bool,
-    prompt_menu: bool,
+    fold: &StreamFold,
     grouped: bool,
     now_ms: u64,
     reduced_motion: bool,
     clock_offset_ms: i64,
 ) -> f32 {
+    let (coarse, prompt_menu) = (fold.coarse_pointer, fold.prompt_menu);
     let key = post.message.to_string();
     scene.set_selectable_owner(-post.message, 0);
     let hover_id = format!("team:post_hover:{key}");
@@ -605,6 +603,7 @@ fn render_post(
             &targets,
             &reply_name,
             narrow,
+            fold,
             &post_attachments(post),
             &format!("post:{}", post.message),
         );
@@ -706,6 +705,7 @@ fn human_post(
     targets: &[(String, Option<IconId>)],
     reply: &str,
     narrow: bool,
+    fold: &StreamFold,
     files: &[StreamAttachment],
     owner: &str,
 ) -> f32 {
@@ -735,36 +735,19 @@ fn human_post(
             (name, icon, width)
         })
         .collect();
-    let metrics = TypeRole::Prompt.metrics();
     let max_width = (width - CARD_PAD_X * 2.0).max(40.0);
-    let top_width = (max_width - if narrow { 64.0 } else { 40.0 }).max(40.0);
-    let tags_width: f32 = tags.iter().map(|(_, _, w)| w + 4.0).sum();
-    let single_line = (top_width - tags_width) >= 75.0;
-    let first_width = if single_line { top_width - tags_width } else { max_width };
-    let mut lines = Vec::new();
-    if let Some(first) =
-        wrap_text_lines_with_breaks(measure, body, first_width, metrics.size, false, FontWeight::Regular).next()
-    {
-        let consumed = first.0.len() + first.1.len();
-        lines.push(first);
-        if let Some(rest) = body.get(consumed..).filter(|rest| !rest.is_empty()) {
-            lines.extend(wrap_text_lines_with_breaks(
-                measure,
-                rest,
-                max_width,
-                metrics.size,
-                false,
-             FontWeight::Regular,));
-        }
-    }
     const PILL_TEXT_GAP: f32 = 4.0;
-    let text_offset = if single_line { 0.0 } else { PILL_TOP_DELTA + PILL_H + PILL_TEXT_GAP };
-    let text_h = metrics.line_height * lines.len().max(1) as f32;
+    let text_offset = if tags.is_empty() { 0.0 } else { PILL_TOP_DELTA + PILL_H + PILL_TEXT_GAP };
+    let expand_key = format!("team_post:{owner}");
+    let max_lines = (!fold.expanded_previews.contains(&expand_key)).then_some(6);
+    let clip = crate::prose::measure_clipped(measure, body, max_width, crate::prose::Surface::Prompt, max_lines);
+    let meta_tm = TypeRole::Meta.metrics();
+    let more_h = if clip.hidden_lines > 0 { meta_tm.line_height + 4.0 } else { 0.0 };
     // Thumbnails sit 8 px below the text, as under a prompt.
     let thumbs = crate::stream::thumb_layout(files, max_width, narrow);
     let files_h = thumbs.iter().map(|r| r.bottom()).fold(0.0_f32, f32::max);
     let files_h = if files_h > 0.0 { files_h + 8.0 } else { 0.0 };
-    let h = CARD_PAD_Y * 2.0 + text_offset + text_h + files_h;
+    let h = CARD_PAD_Y * 2.0 + text_offset + clip.height + more_h + files_h;
     scene.fill_rect(Rect::new(x, y, width, h), pal.bg2, crate::tokens::R_CARD);
     let mut tx = x + CARD_PAD_X;
     for (tag, icon, w) in tags {
@@ -787,33 +770,19 @@ fn human_post(
         tx += w + 4.0;
     }
     let first = scene.selectable_len();
-    for (index, (line, after)) in lines.iter().enumerate() {
-        let start = scene.selectable_len();
-        scene.selectable_text(
-            Rect::new(
-                x + CARD_PAD_X
-                    + if single_line && index == 0 {
-                        tags_width
-                    } else {
-                        0.0
-                    },
-                y + CARD_PAD_Y + text_offset + index as f32 * metrics.line_height,
-                0.0,
-                metrics.line_height,
-            ),
-            line,
-            pal.fg1,
-            measure,
-            metrics,
-            FontWeight::Regular,
-            false,
-            None,
-        );
-        scene.selectable_break(start, SpanBreak::from_whitespace(after));
-    }
+    let ty = y + CARD_PAD_Y + text_offset;
+    crate::prose::render_clipped(scene, pal, measure, body, x + CARD_PAD_X, ty, max_width, crate::prose::Surface::Prompt, max_lines);
     scene.selectable_break(first, SpanBreak::Block);
+    if clip.hidden_lines > 0 {
+        let more = format!("+{} lines", clip.hidden_lines);
+        let more_w = measure.measure_width(&more, meta_tm.size, false, FontWeight::Medium);
+        let more_r = Rect::new(x + CARD_PAD_X, ty + clip.height + 4.0, more_w, meta_tm.line_height);
+        label(scene, more_r, &more, pal.link, meta_tm.size, false, true);
+        let hit_h = crate::tokens::pointer_size(meta_tm.line_height, fold.coarse_pointer);
+        hit(scene, Rect::new(more_r.x, more_r.center_y() - hit_h * 0.5, more_w.max(64.0), hit_h), "stream:expand_preview", expand_key);
+    }
     crate::stream::render_attachment_thumbs(scene, pal, measure, files, &thumbs, x + CARD_PAD_X,
-        y + CARD_PAD_Y + text_offset + text_h + 8.0, owner);
+        ty + clip.height + more_h + 8.0, owner);
     y + h
 }
 
@@ -1172,7 +1141,7 @@ mod tests {
         let (x, y, width) = (40.0, 100.0, 560.0);
         render_post(
             &mut scene, &pal, &measure, &team, entry_post, x, y, width,
-            false, false, false, false, 0, false, 0,
+            false, &StreamFold::default(), false, 0, false, 0,
         );
         let frame = scene.finish();
         let icon_rect = frame.commands.iter().find_map(|c| match c {
@@ -1187,7 +1156,8 @@ mod tests {
                 if entry_post.body.starts_with(text.as_str()) => Some((*tx, *ty)),
             _ => None,
         }).expect("user post text");
-        assert_eq!(first_text.1, y + 12.0);
+        let expected_y = y + 12.0 + if entry_post.to == "lead" { 0.0 } else { PILL_TOP_DELTA + PILL_H + 4.0 };
+        assert_eq!(first_text.1, expected_y);
     }
 
     #[test]

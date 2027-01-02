@@ -81,25 +81,25 @@ impl VfWebApp {
         &mut self,
         session_uid: &str,
         env: vf_harness_proto::events::Envelope,
-    ) -> bool {
+    ) -> u32 {
         if self.active_member_peek() != Some(session_uid)
             || env.addr.session != session_uid
             || env.addr.branch != "main"
         {
-            return false;
+            return 0;
         }
         let Some(state) = self
             .peek_stream
             .as_mut()
             .filter(|state| state.matches_session(session_uid))
         else {
-            return false;
+            return 0;
         };
         state.apply_server_event(vf_harness_proto::events::ServerEventEnvelope {
             seq: env.seq.unwrap_or(0),
             event: env.ev,
         });
-        true
+        EVENT_NEEDS_RENDER | if state.take_branch_gap_resync() { EVENT_RESYNC_BRANCH } else { 0 }
     }
 
     pub fn clear_peek_stream(&mut self) {

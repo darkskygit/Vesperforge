@@ -870,6 +870,7 @@ const DIFF_UNDO_TTL_MS: u64 = 60_000;
 const EVENT_NEEDS_RENDER: u32 = 1;
 const EVENT_REFRESH_DIFF: u32 = 1 << 1;
 const EVENT_SURFACE_DOC_PATCH: u32 = 1 << 2;
+pub const EVENT_RESYNC_BRANCH: u32 = 1 << 3;
 
 impl VfWebApp {
     pub fn composer_has_slash_matches(&self) -> bool {
@@ -2639,7 +2640,7 @@ impl VfWebApp {
         if env.seq.is_some_and(|seq| seq > 0 && seq <= self.state.last_seq) {
             return 0;
         }
-        let flags = match &env.ev {
+        let mut flags = match &env.ev {
             ServerEvent::DocPatch { session_uid, .. }
                 if !self.state.matches_session(session_uid)
                     && !self.sessions.rows.iter().chain(&self.sessions.archived_rows)
@@ -2661,6 +2662,9 @@ impl VfWebApp {
                 seq: env.seq.unwrap_or(0),
                 event: env.ev,
             });
+            if self.state.take_branch_gap_resync() {
+                flags |= EVENT_RESYNC_BRANCH;
+            }
         }
         flags
     }
@@ -4767,8 +4771,9 @@ impl VfWebApp {
                         self.interaction
                             .set_pressed(Some(region.id.clone()), self.now_ms);
                     }
+                    let had_split = self.fold.split_menu_for.is_some();
                     self.close_transient_menus(&region.action);
-                    if !self.dismiss_host_menu_for_action(&region.action) {
+                    if !self.dismiss_host_menu_for_action(&region.action) && !(had_split && region.action == "deck:bg") {
                         self.handle_hit_action(&region.action, &region.payload, &mut intents);
                         if region.action == "nav:row" && clicks == 2 { self.tree_key("Enter", false, false, &mut intents); }
                     }

@@ -1393,6 +1393,7 @@ pub struct ClientState {
     /// Turn keys of runs this client started, from the prompt acknowledgement.
     pub run_turn_keys: BTreeMap<i64, String>,
     pub pending_summary_branch: Option<String>,
+    pub branch_gap_resync: bool,
     /// The hand off asked for here, from the request until its checkpoint lands or it fails.
     pub handoff: Option<HandoffRequest>,
     pub plugin_docs: BTreeMap<(String, String, Option<String>, Option<String>), Value>,
@@ -1536,6 +1537,7 @@ impl ClientState {
             loaded_run: None,
             run_turn_keys: BTreeMap::new(),
             pending_summary_branch: None,
+            branch_gap_resync: false,
             handoff: None,
             plugin_docs: BTreeMap::new(),
             plugin_view_data: BTreeMap::new(),
@@ -2072,7 +2074,12 @@ impl ClientState {
     }
 
     /// Loads a branch path snapshot returned by `GET /v1/sessions/{s}/branches/{b}`.
+    pub fn take_branch_gap_resync(&mut self) -> bool {
+        std::mem::replace(&mut self.branch_gap_resync, false)
+    }
+
     pub fn load_path_snapshot(&mut self, snap: PathSnapshot) {
+        self.branch_gap_resync = false;
         let session_uid = snap.addr.session.clone();
         let branch_id = snap.addr.branch.clone();
         let same_session = self.session.as_ref().is_some_and(|s| s.uid == session_uid);
@@ -2349,6 +2356,8 @@ impl ClientState {
                 let kind = node.kind;
                 let call_node_id = node.call_node_id;
                 let call_id = node.call_id.clone();
+                let already_known = self.nodes.contains_key(&node_id);
+                let is_active = self.active_branch_id() == Some(branch_id.as_str());
                 self.nodes.insert(node_id, node);
                 if matches!(kind, NodeKind::ToolResult | NodeKind::SkippedToolResult)
                     && let Some(cid) = call_node_id
@@ -2364,6 +2373,8 @@ impl ClientState {
                         branch.head_node_id.is_none() || parent_id == branch.head_node_id;
                     if should_advance {
                         branch.head_node_id = Some(node_id);
+                    } else if !already_known && is_active {
+                        self.branch_gap_resync = true;
                     }
                 }
                 if let Some(run) = self.active_runs.get_mut(&branch_id) {
