@@ -4,6 +4,7 @@
 #include "metal_kernel.hpp"
 #include "glm_batch.hpp"
 #include "mlx/config.h"
+#include "sampling_readout.hpp"
 #include "session_transaction.hpp"
 #include "text_readout.hpp"
 
@@ -34,12 +35,19 @@ struct Stats {
     uint64_t draft_rows = 0;
 };
 
+struct SampledDraft {
+    Array q_probs;
+    uint32_t token = no_draft;
+    uint64_t abs_pos = 0;
+};
+
 struct State {
     explicit State(int context) : cache(context) {}
 
     glm53::Cache cache;
     std::optional<Array> pending;
     std::optional<uint32_t> drafted_input;
+    std::optional<SampledDraft> sampled_draft;
     Stats stats;
     bool valid = true;
 };
@@ -48,6 +56,7 @@ inline void invalidate(State& state) {
     state.valid = false;
     state.pending.reset();
     state.drafted_input.reset();
+    state.sampled_draft.reset();
 }
 
 struct NonFiniteLogits : std::runtime_error {
@@ -58,19 +67,21 @@ struct Mark {
     transaction::GlmMark cache;
     std::optional<Array> pending;
     std::optional<uint32_t> drafted_input;
+    std::optional<SampledDraft> sampled_draft;
     Stats stats;
     bool valid;
 };
 
 inline Mark capture(const State& state) {
     return {transaction::capture(state.cache), state.pending, state.drafted_input,
-            state.stats, state.valid};
+            state.sampled_draft, state.stats, state.valid};
 }
 
 inline void restore(State& state, const Mark& mark) {
     transaction::restore(state.cache, mark.cache);
     state.pending = mark.pending;
     state.drafted_input = mark.drafted_input;
+    state.sampled_draft = mark.sampled_draft;
     state.stats = mark.stats;
     state.valid = mark.valid;
 }
@@ -640,6 +651,7 @@ inline void observe(const Weights& w, State& state, const Array& raw, const Arra
         }
         state.pending = std::move(pending);
         state.drafted_input.reset();
+        state.sampled_draft.reset();
     } catch (...) {
         restore(state, before);
         throw;
@@ -849,6 +861,7 @@ inline void observe_cohort(const Weights& w, std::span<const ObserveView> views)
             }
             state.pending = mx::gather(view.raw, Array(rows - 1), 0, {1, glm53::hidden});
             state.drafted_input.reset();
+            state.sampled_draft.reset();
         }
         const auto indexer = attention + "indexer";
         const auto kv = attention + "kv_a_proj_with_mqa";
@@ -1000,6 +1013,82 @@ inline uint32_t draft(const Weights& w, Parameters& params, State& state, uint32
         evaluate(state.cache, {pick});
         const auto result = pick.item<uint32_t>();
         state.drafted_input = token;
+        state.sampled_draft.reset();
+        ++state.stats.drafts;
+        ++state.stats.draft_rows;
+        return result;
+    } catch (...) {
+        restore(state, before);
+        throw;
+    }
+}
+
+inline uint32_t draft_sampled(const Weights& w, Parameters& params, State& state, uint32_t token,
+                              const Array& embedding, const sampling::Params& sample,
+                              std::span<const uint32_t> mask_words,
+                              std::span<const uint32_t> seen_words,
+                              const glm_schedule::Decode& schedule) {
+    if (!state.valid || !state.pending || state.drafted_input || token >= glm53::vocabulary ||
+        embedding.shape() != mx::Shape{1, glm53::hidden}) {
+        throw std::logic_error("GLM NextN sampled draft needs one undrafted trunk row");
+    }
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f) ||
+        !std::isfinite(sample.presence_penalty)) {
+        throw std::invalid_argument("GLM NextN sampled draft requires finite sampling parameters");
+    }
+    const size_t word_count = (static_cast<size_t>(glm53::vocabulary) + 31u) / 32u;
+    const bool has_mask = (sample.flags & sampling::flag_mask) != 0;
+    const bool has_seen =
+        (sample.flags & sampling::flag_seen) != 0 && sample.presence_penalty != 0.0f;
+    if (has_mask && mask_words.size() != word_count) {
+        throw std::invalid_argument("sampling mask has the wrong number of words");
+    }
+    if (has_seen && seen_words.size() != word_count) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
+    sampling::Params p = sample;
+    if (!has_mask) {
+        p.flags &= ~sampling::flag_mask;
+    }
+    if (!has_seen) {
+        p.flags &= ~sampling::flag_seen;
+    }
+    const auto before = capture(state);
+    std::weak_ptr<Array::Data> latent_data, pools_data;
+    if (const auto& storage = state.cache.latent.storage()) {
+        latent_data = storage->data_shared_ptr();
+    }
+    if (const auto& storage = state.cache.pools.storage()) {
+        pools_data = storage->data_shared_ptr();
+    }
+    const int pools_before = state.cache.pools.size();
+    try {
+        auto x = fuse(w, *state.pending, embedding);
+        auto branch = norm(w, x, "input_layernorm");
+        x = x + glm53::mla_with_weights(w, params.absorb_key, params.absorb_value,
+            attention, branch, state.cache, schedule.defer_sparse(), 1, true);
+        x = x + glm53::moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
+                          layer, false, state.cache.decode_moe, &schedule);
+        auto logits = w.linear(norm(w, x, "shared_head.norm"), "lm_head");
+        auto drafted = sampling::sample_draft_probs(
+            logits, p,
+            has_mask ? mask_words : std::span<const uint32_t>{},
+            has_seen ? seen_words : std::span<const uint32_t>{});
+        // Wait if an async observe still holds a bank that this draft updates in place.
+        // Check pools only when a new pool was appended, because sparse attention slices an unchanged pool bank.
+        if (latent_data.use_count() > 1 ||
+            (state.cache.pools.size() > pools_before && pools_data.use_count() > 1)) {
+            mx::synchronize();
+        }
+        evaluate(state.cache, {drafted.readout, drafted.q_probs});
+        const auto* out = drafted.readout.data<uint32_t>();
+        if (!out[0]) {
+            throw std::runtime_error(has_mask ? "sampling found no finite allowed token"
+                                              : "non-finite GLM NextN draft logits");
+        }
+        const uint32_t result = out[1];
+        state.drafted_input = token;
+        state.sampled_draft = SampledDraft{std::move(drafted.q_probs), result, p.abs_pos};
         ++state.stats.drafts;
         ++state.stats.draft_rows;
         return result;
@@ -1773,13 +1862,15 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
                 const auto& lb = cache[i].latent.storage();
                 if (probes[i].latent_ptr && probes[i].latent_cap >= position + 2 &&
                     (!lb || lb->buffer().raw_ptr() != probes[i].latent_ptr)) {
-                    throw std::runtime_error("GLM NextN verify copied a fixed-capacity MLA latent bank");
+                    throw std::runtime_error(
+                        "GLM NextN verify copied a fixed-capacity MLA latent bank");
                 }
                 const auto& pb = cache[i].pools.storage();
                 if (probes[i].pools_ptr && pb && pb->dtype() == probes[i].pools_dtype &&
                     probes[i].pools_cap >= cache[i].pools.size() &&
                     pb->buffer().raw_ptr() != probes[i].pools_ptr) {
-                    throw std::runtime_error("GLM NextN verify copied a fixed-capacity MLA pool bank at layer " + std::to_string(i) + " pos " + std::to_string(position) + " size " + std::to_string(cache[i].pools.size()) + " cap " + std::to_string(probes[i].pools_cap));
+                    throw std::runtime_error(
+                        "GLM NextN verify copied a fixed-capacity MLA pool bank");
                 }
             }
         }
@@ -1825,6 +1916,7 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
 
         state.pending = glm53::row_slice(rows.raw, committed - 1, committed);
         state.drafted_input.reset();
+        state.sampled_draft.reset();
         uint32_t proposal = no_draft;
         if (draft_next) {
             proposal = draft(w, params, state, current,
@@ -1837,6 +1929,267 @@ Step verify_mtp2(Weights& w, glm53::Parameters& trunk, Parameters& params,
             std::copy_n(host_scores->data<float>(), logits.size(), logits.data());
         }
         return {{next, current}, static_cast<uint32_t>(committed), proposal};
+    } catch (...) {
+        schedule.roots().clear();
+        for (int i = 0; i < layers; ++i) {
+            transaction::restore(cache[i], before[i]);
+        }
+        restore(state, head_before);
+        throw;
+    }
+}
+
+template<class Embed>
+Step verify_mtp2_sampled(Weights& w, glm53::Parameters& trunk, Parameters& params,
+                         std::span<glm53::Cache> cache, State& state,
+                         uint32_t tok0, uint32_t draft1, int position, int context,
+                         uint32_t max_rows, const sampling::Params& sample,
+                         std::span<const uint32_t> seen0_words,
+                         std::span<const uint32_t> eos, glm_schedule::Decode& schedule,
+                         Embed&& embed, const GreedyGrammarOracle* grammar = nullptr) {
+    using namespace glm53;
+    if (cache.size() != layers || position < 1 || (context > 0 && position >= context - 1) ||
+        tok0 >= vocabulary || draft1 >= vocabulary || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("invalid GLM NextN sampled verification frontier");
+    }
+    if (max_rows < 2) {
+        throw std::invalid_argument("GLM NextN sampled verification needs room for two rows");
+    }
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f) ||
+        !std::isfinite(sample.presence_penalty)) {
+        throw std::invalid_argument("GLM NextN sampled verification requires finite sampling parameters");
+    }
+    const size_t word_count = (static_cast<size_t>(vocabulary) + 31u) / 32u;
+    const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+    const bool has_seen =
+        (sample.flags & sampling::flag_seen) != 0 && sample.presence_penalty != 0.0f;
+    if (has_seen && seen0_words.size() != word_count) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
+    if (std::any_of(trunk.experts_ready.begin() + 3, trunk.experts_ready.end(),
+                    [](bool ready) { return !ready; })) {
+        throw std::logic_error("GLM NextN verification requires a prefilled trunk");
+    }
+    for (int i = 0; i < layers; ++i) {
+        if (sparse(i) && (cache[i].latent.size() != position ||
+                          cache[i].pools.size() != position / pool_width)) {
+            throw std::logic_error("GLM NextN and trunk MLA positions disagree");
+        }
+    }
+    if (!state.valid || !state.pending || state.drafted_input != tok0 ||
+        state.cache.latent.size() != position || !state.sampled_draft ||
+        state.sampled_draft->token != draft1 || state.sampled_draft->abs_pos != sample.abs_pos) {
+        invalidate(state);
+        return {{0, 0}, 0, no_draft};
+    }
+
+    const Array q_probs = state.sampled_draft->q_probs;
+    const std::array ids{tok0, draft1};
+    auto input = embed(std::span<const uint32_t>(ids));
+    if (input.shape() != mx::Shape{2, hidden} || input.dtype() != mx::bfloat16) {
+        throw std::runtime_error("GLM NextN verification requires 2 BF16 embedding rows");
+    }
+    const bool verify_donation =
+        glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_MTP_VERIFY_DONATION", false);
+    struct BankProbe {
+        const void* latent_ptr = nullptr;
+        int latent_cap = 0;
+        const void* pools_ptr = nullptr;
+        int pools_cap = 0;
+        mx::Dtype pools_dtype = mx::bfloat16;
+    };
+    std::array<BankProbe, layers> probes{};
+    TrunkMark before, first;
+    for (int i = 0; i < layers; ++i) {
+        before[i] = transaction::capture(cache[i]);
+        if (verify_donation && sparse(i)) {
+            if (const auto& lb = cache[i].latent.storage()) {
+                probes[i].latent_ptr = lb->buffer().raw_ptr();
+                probes[i].latent_cap = lb->shape(0);
+            }
+            if (const auto& pb = cache[i].pools.storage()) {
+                probes[i].pools_ptr = pb->buffer().raw_ptr();
+                probes[i].pools_cap = pb->shape(0);
+                probes[i].pools_dtype = pb->dtype();
+            }
+        }
+    }
+    const auto head_before = capture(state);
+    const auto rollback_all = [&]() -> Step {
+        schedule.roots().clear();
+        for (int i = 0; i < layers; ++i) {
+            transaction::restore(cache[i], before[i]);
+        }
+        restore(state, head_before);
+        invalidate(state);
+        return {{0, 0}, 0, no_draft};
+    };
+
+    try {
+        auto rows = trunk_pair(w, trunk, cache, input, schedule, first);
+        if (rows.scores.shape() != mx::Shape{2, vocabulary}) {
+            throw std::runtime_error("invalid GLM NextN verification logits shape");
+        }
+        sampling::Params params0 = sample;
+        if (has_grammar) {
+            params0.flags |= sampling::flag_mask;
+        } else {
+            params0.flags &= ~sampling::flag_mask;
+        }
+        if (!has_seen) {
+            params0.flags &= ~sampling::flag_seen;
+        }
+        std::vector<uint32_t> mask_scratch;
+        if (has_grammar) {
+            mask_scratch.resize(word_count);
+            if (!grammar->fill_mask(grammar->ctx, 0, mask_scratch.data(), word_count)) {
+                return rollback_all();
+            }
+        }
+        const auto mask_span = has_grammar
+            ? std::span<const uint32_t>(mask_scratch)
+            : std::span<const uint32_t>{};
+        const auto seen0_span = has_seen ? seen0_words : std::span<const uint32_t>{};
+        auto r0 = sampling::rejection_verify_row0(
+            row_slice(rows.scores, 0, 1), q_probs, draft1, params0, mask_span, seen0_span);
+        if (schedule.grouped()) {
+            schedule.readout(r0, rows.scores, rows.raw);
+        } else {
+            mx::eval(r0, rows.scores, rows.raw);
+        }
+        if (verify_donation) {
+            for (int i = 0; i < layers; ++i) {
+                if (!sparse(i)) {
+                    continue;
+                }
+                const auto& lb = cache[i].latent.storage();
+                if (probes[i].latent_ptr && probes[i].latent_cap >= position + 2 &&
+                    (!lb || lb->buffer().raw_ptr() != probes[i].latent_ptr)) {
+                    throw std::runtime_error(
+                        "GLM NextN verify copied a fixed-capacity MLA latent bank at layer " +
+                        std::to_string(i) + " pos " + std::to_string(position) + " cap " +
+                        std::to_string(probes[i].latent_cap) + " new_cap " +
+                        std::to_string(lb ? lb->shape(0) : 0));
+                }
+                const auto& pb = cache[i].pools.storage();
+                if (probes[i].pools_ptr && pb && pb->dtype() == probes[i].pools_dtype &&
+                    probes[i].pools_cap >= cache[i].pools.size() &&
+                    pb->buffer().raw_ptr() != probes[i].pools_ptr) {
+                    throw std::runtime_error(
+                        "GLM NextN verify copied a fixed-capacity MLA pool bank at layer " +
+                        std::to_string(i));
+                }
+            }
+        }
+        const auto* r0_words = r0.template data<uint32_t>();
+        if (!r0_words[0]) {
+            return rollback_all();
+        }
+        const auto terminal = [&](uint32_t token) {
+            return std::find(eos.begin(), eos.end(), token) != eos.end();
+        };
+        const uint32_t emitted0 = r0_words[2];
+        const bool accepted = (r0_words[1] != 0u) && !terminal(emitted0);
+        if (has_grammar && !grammar->advance_token(grammar->ctx, 0, emitted0)) {
+            return rollback_all();
+        }
+
+        std::vector<uint32_t> seen1_buf;
+        uint32_t emitted1 = emitted0;
+        if (accepted) {
+            sampling::Params params1 = params0;
+            params1.abs_pos = sample.abs_pos + 1u;
+            if (has_grammar && !grammar->fill_mask(grammar->ctx, 1, mask_scratch.data(), word_count)) {
+                return rollback_all();
+            }
+            std::span<const uint32_t> seen1_span;
+            if (has_seen) {
+                seen1_buf.assign(seen0_words.begin(), seen0_words.end());
+                if ((draft1 >> 5) < seen1_buf.size()) {
+                    seen1_buf[draft1 >> 5] |= 1u << (draft1 & 31u);
+                }
+                seen1_span = seen1_buf;
+            }
+            auto r1 = sampling::sample_readout(
+                row_slice(rows.scores, 1, 2), {&params1, 1}, mask_span, seen1_span);
+            mx::eval(r1);
+            const auto* r1_words = r1.template data<uint32_t>();
+            if (!r1_words[0]) {
+                return rollback_all();
+            }
+            emitted1 = r1_words[1];
+            if (has_grammar && !grammar->advance_token(grammar->ctx, 1, emitted1)) {
+                return rollback_all();
+            }
+        }
+
+        const uint32_t committed = accepted ? 2u : 1u;
+        const uint32_t current = accepted ? emitted1 : emitted0;
+        const bool draft_next = !terminal(current) && (committed + 1u < max_rows) &&
+            (context <= 0 || position + static_cast<int>(committed) < context);
+
+        if (accepted) {
+            prime(w, state, row_slice(rows.raw, 0, 1), row_slice(input, 1, 2));
+        } else {
+            for (int i = 0; i < layers; ++i) {
+                transaction::restore(cache[i], first[i]);
+            }
+        }
+        state.pending = row_slice(rows.raw, static_cast<int>(committed - 1u),
+                                  static_cast<int>(committed));
+        state.drafted_input.reset();
+        state.sampled_draft.reset();
+        ++state.stats.verify_steps;
+        state.stats.accepted += accepted;
+        state.stats.committed += committed;
+
+        if (!draft_next) {
+            if (accepted) {
+                evaluate(state.cache);
+            }
+            return {{emitted0, current}, committed, no_draft};
+        }
+        if (has_grammar) {
+            const bool ok_mask = grammar->fill_mask(
+                grammar->ctx, static_cast<int>(committed), mask_scratch.data(), word_count);
+            const bool any_allowed = ok_mask && std::any_of(
+                mask_scratch.begin(), mask_scratch.end(), [](uint32_t word) { return word != 0u; });
+            if (!any_allowed) {
+                if (accepted) {
+                    evaluate(state.cache);
+                }
+                invalidate(state);
+                return {{emitted0, current}, committed, no_draft};
+            }
+        }
+
+        sampling::Params params_next = params0;
+        params_next.abs_pos = sample.abs_pos + static_cast<uint64_t>(committed);
+        std::vector<uint32_t> seen_next_buf;
+        std::span<const uint32_t> seen_next_span;
+        if (has_seen) {
+            seen_next_buf = (committed == 2u)
+                ? std::move(seen1_buf)
+                : std::vector<uint32_t>(seen0_words.begin(), seen0_words.end());
+            if ((current >> 5) < seen_next_buf.size()) {
+                seen_next_buf[current >> 5] |= 1u << (current & 31u);
+            }
+            seen_next_span = seen_next_buf;
+        }
+        const auto committed_stats = state.stats;
+        uint32_t proposal = no_draft;
+        try {
+            proposal = draft_sampled(
+                w, params, state, current,
+                embed(std::span<const uint32_t>(&current, 1)),
+                params_next, mask_span, seen_next_span, schedule);
+        } catch (...) {
+            restore(state, head_before);
+            state.stats = committed_stats;
+            invalidate(state);
+            proposal = no_draft;
+        }
+        return {{emitted0, current}, committed, proposal};
     } catch (...) {
         schedule.roots().clear();
         for (int i = 0; i < layers; ++i) {

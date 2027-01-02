@@ -3748,6 +3748,445 @@ void bench_decode_pool_scores_heads() {
     unsetenv("VESPERFORGE_GLM_DECODE_HEAD_TILES_VEC");
 }
 
+void test_batch_sampled_mtp(SyntheticModel& model) {
+    auto embed = [&](std::span<const uint32_t> ids) {
+        Array idx(ids.data(), {static_cast<int>(ids.size())}, mx::uint32);
+        return mx::take(*model.embed_table, idx, 0);
+    };
+    const size_t word_count = (static_cast<size_t>(glm::vocabulary) + 31u) / 32u;
+    const uint32_t verify_flags = schedule_flags | 4u;
+
+    auto make_params = [](uint64_t seed, uint64_t abs_pos, float temp, int top_k, float top_p,
+                          float presence_penalty, bool has_seen) {
+        sampling::Params p{};
+        p.seed = seed;
+        p.abs_pos = abs_pos;
+        p.temperature = temp;
+        p.top_p_q20 = static_cast<uint32_t>(std::lround(
+            static_cast<double>(top_p) * static_cast<double>(sampling::top_p_one)));
+        p.top_k = static_cast<uint32_t>(top_k);
+        p.flags = has_seen ? sampling::flag_seen : 0u;
+        p.presence_penalty = presence_penalty;
+        return p;
+    };
+    auto set_bit = [](std::vector<uint32_t>& words, uint32_t token) {
+        if ((token >> 5) < words.size()) {
+            words[token >> 5] |= 1u << (token & 31u);
+        }
+    };
+    auto compare_sampled_state = [&](const LaneBundle& a, const LaneBundle& b,
+                                     const std::string& tag) {
+        compare_lane_state(a.trunk, a.state, b.trunk, b.state, tag);
+        check(a.state.sampled_draft.has_value() == b.state.sampled_draft.has_value(),
+              tag + " sampled_draft presence");
+        if (a.state.sampled_draft) {
+            check(a.state.sampled_draft->token == b.state.sampled_draft->token &&
+                  a.state.sampled_draft->abs_pos == b.state.sampled_draft->abs_pos,
+                  tag + " sampled_draft meta");
+            compare_bits(a.state.sampled_draft->q_probs, b.state.sampled_draft->q_probs,
+                         tag + " sampled_draft q_probs");
+        }
+    };
+
+    setenv("VESPERFORGE_GLM_MTP_VERIFY_DONATION", "1", 1);
+
+    // 1. Multi-step bit-exact parity across W=2..4 with top_k, top_p, presence_penalty,
+    // donation probe, and cache root audit enabled.
+    for (const size_t width : {2u, 3u, 4u}) {
+        mx::synchronize();
+        mx::clear_cache();
+        constexpr int context = 2120;
+        const std::array<int, 4> base_positions{128, 2047, 2051, 2055};
+        std::vector<LaneBundle> ref_lanes, batch_lanes;
+        ref_lanes.reserve(width);
+        batch_lanes.reserve(width);
+        std::vector<int> cur_pos(width);
+        std::vector<uint32_t> tok0s(width);
+        std::vector<uint32_t> draft1s(width);
+        std::vector<std::vector<uint32_t>> ref_seen(width, std::vector<uint32_t>(word_count, 0u));
+        std::vector<std::vector<uint32_t>> bat_seen(width, std::vector<uint32_t>(word_count, 0u));
+        for (size_t n = 0; n < width; ++n) {
+            cur_pos[n] = base_positions[n];
+            tok0s[n] = static_cast<uint32_t>(17 + n * 29);
+            const uint64_t seed = 9100 + width * 500 + n * 97;
+            ref_lanes.emplace_back(cur_pos[n], context, seed, tok0s[n]);
+            batch_lanes.emplace_back(cur_pos[n], context, seed, tok0s[n]);
+            ref_lanes[n].state.drafted_input.reset();
+            batch_lanes[n].state.drafted_input.reset();
+            ref_lanes[n].state.cache = seed_layer_cache(glm::layers, cur_pos[n] - 1, context, seed + 900, true);
+            batch_lanes[n].state.cache = seed_layer_cache(glm::layers, cur_pos[n] - 1, context, seed + 900, true);
+
+            set_bit(ref_seen[n], tok0s[n]);
+            set_bit(bat_seen[n], tok0s[n]);
+            const auto p0 = make_params(0x5a17u + n, static_cast<uint64_t>(cur_pos[n] + 1),
+                                        0.8f, 32, 0.9f, 0.4f, true);
+            const glm_schedule::Decode d_sched(verify_flags, 8);
+            const uint32_t rd = glm_mtp::draft_sampled(
+                model.weights, model.nextn, ref_lanes[n].state, tok0s[n],
+                embed({&tok0s[n], 1}), p0, {}, ref_seen[n], d_sched);
+            const uint32_t bd = glm_mtp::draft_sampled(
+                model.weights, model.nextn, batch_lanes[n].state, tok0s[n],
+                embed({&tok0s[n], 1}), p0, {}, bat_seen[n], d_sched);
+            check(rd == bd, "initial sampled draft mismatch");
+            draft1s[n] = rd;
+        }
+
+        for (int step = 0; step < 3; ++step) {
+            std::vector<glm_mtp::Step> ref_steps(width);
+            std::vector<glm_mtp::BatchSampledVerifyLane> batch_inputs;
+            batch_inputs.reserve(width);
+            for (size_t n = 0; n < width; ++n) {
+                const auto p = make_params(0x5a17u + n, static_cast<uint64_t>(cur_pos[n] + 1),
+                                           0.8f, 32, 0.9f, 0.4f, true);
+                glm_schedule::Decode ref_sched(verify_flags, 8);
+                ref_steps[n] = glm_mtp::verify_mtp2_sampled(
+                    model.weights, model.trunk, model.nextn, ref_lanes[n].trunk, ref_lanes[n].state,
+                    tok0s[n], draft1s[n], cur_pos[n], context, 8u, p, ref_seen[n], {}, ref_sched, embed);
+                batch_inputs.push_back({batch_lanes[n].trunk, &batch_lanes[n].state,
+                                        tok0s[n], draft1s[n], cur_pos[n], context, 8u, p,
+                                        bat_seen[n], {}});
+            }
+            glm_schedule::Decode bat_sched(verify_flags, 8);
+            size_t active_width = 0;
+            const auto bat_steps = glm_mtp::verify_mtp2_sampled_batch(
+                model.weights, model.trunk, model.nextn, batch_inputs, bat_sched, embed, &active_width);
+            check(active_width == width && bat_steps.size() == width, "sampled batch active width");
+            for (size_t n = 0; n < width; ++n) {
+                const auto tag = "sampled parity W=" + std::to_string(width) +
+                    " step=" + std::to_string(step) + " lane=" + std::to_string(n);
+                check(bat_steps[n].tokens == ref_steps[n].tokens &&
+                      bat_steps[n].count == ref_steps[n].count &&
+                      bat_steps[n].next_draft == ref_steps[n].next_draft, tag + " step");
+                check(bat_steps[n].count == 1u || bat_steps[n].count == 2u, tag + " count");
+                check(bat_steps[n].next_draft != glm_mtp::no_draft, tag + " next_draft");
+                compare_sampled_state(batch_lanes[n], ref_lanes[n], tag);
+                if (bat_steps[n].count == 2u) {
+                    set_bit(ref_seen[n], draft1s[n]);
+                    set_bit(bat_seen[n], draft1s[n]);
+                }
+                cur_pos[n] += static_cast<int>(bat_steps[n].count);
+                tok0s[n] = bat_steps[n].tokens[bat_steps[n].count - 1u];
+                set_bit(ref_seen[n], tok0s[n]);
+                set_bit(bat_seen[n], tok0s[n]);
+                draft1s[n] = bat_steps[n].next_draft;
+            }
+        }
+        std::printf("PASS sampled_mtp parity W=%zu (3 steps, donation+audit, 0 ULP)\n", width);
+    }
+
+    // 2. W=1 grammar constraint: row 1 mask depends on row 0 emitted token, and empty next-draft
+    // mask preserves the committed trunk while clearing the next proposal.
+    {
+        mx::synchronize();
+        mx::clear_cache();
+        constexpr int pos = 40;
+        constexpr int context = 128;
+        constexpr uint32_t tok0 = 23;
+        const auto make_drafted = [&](uint64_t seed, const std::vector<uint32_t>& init_mask) {
+            LaneBundle b(pos, context, seed, tok0);
+            b.state.drafted_input.reset();
+            b.state.cache = seed_layer_cache(glm::layers, pos - 1, context, seed + 900, true);
+            auto p = make_params(0x7711u, pos + 1, 0.7f, 0, 1.0f, 0.0f, false);
+            p.flags |= sampling::flag_mask;
+            const glm_schedule::Decode d_sched(verify_flags, 8);
+            const uint32_t d1 = glm_mtp::draft_sampled(
+                model.weights, model.nextn, b.state, tok0, embed({&tok0, 1}), p, init_mask, {}, d_sched);
+            return std::pair{std::move(b), d1};
+        };
+
+        std::vector<uint32_t> row0_mask(word_count, 0u);
+        set_bit(row0_mask, 5);
+        set_bit(row0_mask, 7);
+        set_bit(row0_mask, 9);
+
+        struct GrammarCtx {
+            std::vector<uint32_t> row0_mask;
+            bool empty_next = false;
+            std::vector<std::pair<int, uint32_t>> advanced;
+            uint32_t row0_emitted = 0;
+        };
+        auto fill_mask_fn = [](void* raw_ctx, int row, uint32_t* out, size_t n) -> bool {
+            auto& ctx = *static_cast<GrammarCtx*>(raw_ctx);
+            std::fill_n(out, n, 0u);
+            auto allow = [&](uint32_t t) {
+                if ((t >> 5) < n) {
+                    out[t >> 5] |= 1u << (t & 31u);
+                }
+            };
+            if (row == 0) {
+                std::copy_n(ctx.row0_mask.data(), n, out);
+                return true;
+            }
+            if (row == 1) {
+                const uint32_t base = (ctx.row0_emitted + 11u) % glm::vocabulary;
+                allow(base);
+                allow((base + 1u) % glm::vocabulary);
+                return true;
+            }
+            if (ctx.empty_next) {
+                return true;
+            }
+            allow(31);
+            allow(33);
+            return true;
+        };
+        auto advance_fn = [](void* raw_ctx, int row, uint32_t tok) -> bool {
+            auto& ctx = *static_cast<GrammarCtx*>(raw_ctx);
+            ctx.advanced.emplace_back(row, tok);
+            if (row == 0) {
+                ctx.row0_emitted = tok;
+            }
+            return true;
+        };
+        auto check_adv_fn = [](void*, int, uint32_t) -> bool { return false; };
+
+        auto [g1, d1] = make_drafted(12345u, row0_mask);
+        GrammarCtx ctx1{row0_mask, false, {}, 0};
+        GreedyGrammarOracle oracle1{&ctx1, check_adv_fn, fill_mask_fn, advance_fn};
+        const auto p = make_params(0x7711u, pos + 1, 0.7f, 0, 1.0f, 0.0f, false);
+        glm_schedule::Decode s1(verify_flags, 8);
+        const auto step1 = glm_mtp::verify_mtp2_sampled(
+            model.weights, model.trunk, model.nextn, g1.trunk, g1.state,
+            tok0, d1, pos, context, 8u, p, {}, {}, s1, embed, &oracle1);
+        check(step1.count == 1u || step1.count == 2u, "grammar step1 count");
+        check(step1.tokens[0] == 5u || step1.tokens[0] == 7u || step1.tokens[0] == 9u,
+              "grammar row0 token outside mask");
+        check(ctx1.advanced.size() == step1.count && ctx1.advanced[0] == std::pair{0, step1.tokens[0]},
+              "grammar row0 advance");
+        if (step1.count == 2u) {
+            const uint32_t base = (step1.tokens[0] + 11u) % glm::vocabulary;
+            check(step1.tokens[1] == base || step1.tokens[1] == (base + 1u) % glm::vocabulary,
+                  "grammar row1 token outside dependent mask");
+            check(ctx1.advanced[1] == std::pair{1, step1.tokens[1]}, "grammar row1 advance");
+        }
+        check(step1.next_draft == 31u || step1.next_draft == 33u,
+              "grammar next_draft outside mask");
+
+        auto [g2, d2] = make_drafted(12345u, row0_mask);
+        GrammarCtx ctx2{row0_mask, true, {}, 0};
+        GreedyGrammarOracle oracle2{&ctx2, check_adv_fn, fill_mask_fn, advance_fn};
+        glm_schedule::Decode s2(verify_flags, 8);
+        const auto step2 = glm_mtp::verify_mtp2_sampled(
+            model.weights, model.trunk, model.nextn, g2.trunk, g2.state,
+            tok0, d2, pos, context, 8u, p, {}, {}, s2, embed, &oracle2);
+        check(step2.count == step1.count && step2.tokens == step1.tokens,
+              "empty next-draft mask must preserve committed tokens");
+        check(step2.next_draft == glm_mtp::no_draft && !g2.state.valid,
+              "empty next-draft mask must clear proposal and invalidate head");
+        for (int i = 0; i < glm::layers; ++i) {
+            compare_opt_bits(g2.trunk[i].conv, g1.trunk[i].conv, "grammar trunk conv");
+            compare_opt_bits(g2.trunk[i].recurrent, g1.trunk[i].recurrent, "grammar trunk recurrent");
+            if (glm::sparse(i)) {
+                check(g2.trunk[i].latent.size() == g1.trunk[i].latent.size(), "grammar trunk latent len");
+                compare_bits(g2.trunk[i].latent.active(), g1.trunk[i].latent.active(), "grammar trunk latent");
+            }
+        }
+        std::printf("PASS sampled_mtp W=1 grammar constraint and empty next-draft preservation\n");
+    }
+
+    // 3. S1 reject rollback and S1 stop_ids truncation rollback match unspeculated single-step
+    // decode logits at 0 ULP with donation probe and cache root audit enabled.
+    for (const bool test_stop_trunc : {false, true}) {
+        mx::synchronize();
+        mx::clear_cache();
+        constexpr int pos = 2051;
+        constexpr int context = 2100;
+        constexpr uint32_t tok0 = 19;
+        const uint64_t seed = test_stop_trunc ? 14200u : 14100u;
+        LaneBundle spec(pos, context, seed, tok0);
+        LaneBundle ctrl(pos, context, seed, tok0);
+        mx::synchronize();
+        spec.state.drafted_input.reset();
+        spec.state.cache = seed_layer_cache(glm::layers, pos - 1, context, seed + 900, true);
+        const auto p = test_stop_trunc
+            ? make_params(0x9922u, pos + 1, 1.0f, 0, 1.0f, 0.0f, false)
+            : make_params(0x9922u, pos + 1, 0.75f, 16, 0.95f, 0.0f, false);
+        const glm_schedule::Decode d_sched(verify_flags, 8);
+        const uint32_t drafted = glm_mtp::draft_sampled(
+            model.weights, model.nextn, spec.state, tok0, embed({&tok0, 1}), p, {}, {}, d_sched);
+
+        std::vector<uint32_t> eos;
+        if (test_stop_trunc) {
+            // Force S1 stop truncation by setting q_probs[drafted] tiny under full softmax
+            // so p_d >= q_d accepts drafted and stop_ids truncates back to S1.
+            std::vector<float> tiny_q(glm::vocabulary, 0.0f);
+            tiny_q[drafted] = 1e-37f;
+            spec.state.sampled_draft->q_probs = Array(tiny_q.data(), {glm::vocabulary}, mx::float32);
+            mx::eval(spec.state.sampled_draft->q_probs);
+            eos = {drafted};
+        } else {
+            // Force S1 rejection by picking a token with zero target mass relative to huge q[draft1].
+            std::vector<float> high_q(glm::vocabulary, 0.0f);
+            const uint32_t force_reject_tok = (drafted + 1u) % glm::vocabulary;
+            high_q[force_reject_tok] = 1.0f;
+            spec.state.sampled_draft->token = force_reject_tok;
+            spec.state.sampled_draft->q_probs = Array(high_q.data(), {glm::vocabulary}, mx::float32);
+            mx::eval(spec.state.sampled_draft->q_probs);
+        }
+        const uint32_t verify_draft = spec.state.sampled_draft->token;
+        glm_schedule::Decode v_sched(verify_flags, 8);
+        const auto step = glm_mtp::verify_mtp2_sampled(
+            model.weights, model.trunk, model.nextn, spec.trunk, spec.state,
+            tok0, verify_draft, pos, context, 8u, p, {}, eos, v_sched, embed);
+        check(step.count == 1u, test_stop_trunc ? "stop trunc must commit 1" : "reject must commit 1");
+        if (test_stop_trunc) {
+            check(step.tokens[0] == drafted, "stop trunc must emit terminal drafted token");
+            check(step.next_draft == glm_mtp::no_draft, "stop trunc must not draft next");
+        }
+
+        // Advance unspeculated control trunk by one plain decode step on tok0.
+        {
+            glm_schedule::Decode c_sched(verify_flags, 8);
+            auto last = glm::forward(model.weights, model.trunk, ctrl.trunk, embed({&tok0, 1}),
+                                     &c_sched, true);
+            auto scores = model.weights.linear(last, "lm_head");
+            c_sched.readout(scores);
+        }
+        // Now run one more plain decode step on both trunks with the same next token and compare logits bit-for-bit.
+        const uint32_t probe_tok = step.tokens[0];
+        glm_schedule::Decode s_next(verify_flags, 8);
+        auto spec_last = glm::forward(model.weights, model.trunk, spec.trunk, embed({&probe_tok, 1}),
+                                      &s_next, true);
+        auto spec_scores = model.weights.linear(spec_last, "lm_head");
+        s_next.readout(spec_scores);
+
+        glm_schedule::Decode c_next(verify_flags, 8);
+        auto ctrl_last = glm::forward(model.weights, model.trunk, ctrl.trunk, embed({&probe_tok, 1}),
+                                      &c_next, true);
+        auto ctrl_scores = model.weights.linear(ctrl_last, "lm_head");
+        c_next.readout(ctrl_scores);
+
+        compare_bits(spec_scores, ctrl_scores,
+                     test_stop_trunc ? "S1 stop trunc next-step logits" : "S1 reject next-step logits");
+        std::printf("PASS sampled_mtp %s rollback matches unspeculated decode at 0 ULP\n",
+                    test_stop_trunc ? "S1 stop truncation" : "S1 reject");
+    }
+
+    // 4. Single-lane count==0 atomic rollback in a W=3 batch: pre-trunk mismatch and post-trunk non-finite.
+    for (const bool post_trunk_nan : {false, true}) {
+        mx::synchronize();
+        mx::clear_cache();
+        constexpr size_t width = 3;
+        constexpr int pos = 35;
+        constexpr int context = 128;
+        constexpr uint32_t poison = glm::vocabulary - 2;
+        std::vector<LaneBundle> bat, ctrl;
+        bat.reserve(width);
+        ctrl.reserve(width);
+        std::vector<uint32_t> tok0s(width), draft1s(width);
+        for (size_t n = 0; n < width; ++n) {
+            tok0s[n] = static_cast<uint32_t>(30 + n * 7);
+            const uint64_t seed = (post_trunk_nan ? 16200u : 16100u) + n * 100;
+            bat.emplace_back(pos, context, seed, tok0s[n]);
+            ctrl.emplace_back(pos, context, seed, tok0s[n]);
+            mx::synchronize();
+            bat[n].state.drafted_input.reset();
+            ctrl[n].state.drafted_input.reset();
+            bat[n].state.cache = seed_layer_cache(glm::layers, pos - 1, context, seed + 900, true);
+            ctrl[n].state.cache = seed_layer_cache(glm::layers, pos - 1, context, seed + 900, true);
+            const auto p = make_params(0x3344u + n, pos + 1, 0.8f, 16, 0.9f, 0.0f, false);
+            const glm_schedule::Decode d_sched(verify_flags, 8);
+            draft1s[n] = glm_mtp::draft_sampled(
+                model.weights, model.nextn, bat[n].state, tok0s[n], embed({&tok0s[n], 1}), p, {}, {}, d_sched);
+            const uint32_t cd = glm_mtp::draft_sampled(
+                model.weights, model.nextn, ctrl[n].state, tok0s[n], embed({&tok0s[n], 1}), p, {}, {}, d_sched);
+            check(draft1s[n] == cd, "rollback setup draft mismatch");
+        }
+        if (!post_trunk_nan) {
+            bat[1].state.sampled_draft->abs_pos += 1u;
+        } else {
+            bat[1].state.drafted_input = poison;
+            tok0s[1] = poison;
+        }
+        auto maybe_poison_embed = [&](std::span<const uint32_t> ids) {
+            auto rows = embed(ids);
+            if (!post_trunk_nan) {
+                return rows;
+            }
+            for (size_t k = 0; k < ids.size(); ++k) {
+                if (ids[k] == poison) {
+                    const int r = static_cast<int>(k);
+                    rows = mx::slice_update(
+                        rows, mx::full({1, glm::hidden}, std::numeric_limits<float>::quiet_NaN(), mx::bfloat16),
+                        {r, 0}, {r + 1, glm::hidden});
+                }
+            }
+            return rows;
+        };
+        std::vector<glm_mtp::BatchSampledVerifyLane> inputs;
+        for (size_t n = 0; n < width; ++n) {
+            const auto p = make_params(0x3344u + n, pos + 1, 0.8f, 16, 0.9f, 0.0f, false);
+            inputs.push_back({bat[n].trunk, &bat[n].state, tok0s[n], draft1s[n],
+                              pos, context, 8u, p, {}, {}});
+        }
+        glm_schedule::Decode b_sched(verify_flags, 8);
+        size_t active_width = 0;
+        const auto steps = glm_mtp::verify_mtp2_sampled_batch(
+            model.weights, model.trunk, model.nextn, inputs, b_sched, maybe_poison_embed, &active_width);
+        check(active_width == (post_trunk_nan ? 3u : 2u), "rollback active_width");
+        check(steps[1].count == 0u && steps[1].next_draft == glm_mtp::no_draft && !bat[1].state.valid,
+              "faulty lane must return count=0 and invalidate head");
+        glm_mtp::invalidate(ctrl[1].state);
+        compare_lane_state(bat[1].trunk, bat[1].state, ctrl[1].trunk, ctrl[1].state,
+                           post_trunk_nan ? "post-trunk NaN rollback" : "pre-trunk mismatch rollback");
+        for (const size_t n : {0u, 2u}) {
+            const auto p = make_params(0x3344u + n, pos + 1, 0.8f, 16, 0.9f, 0.0f, false);
+            glm_schedule::Decode ref_sched(verify_flags, 8);
+            const auto ref = glm_mtp::verify_mtp2_sampled(
+                model.weights, model.trunk, model.nextn, ctrl[n].trunk, ctrl[n].state,
+                tok0s[n], draft1s[n], pos, context, 8u, p, {}, {}, ref_sched, embed);
+            check(steps[n].tokens == ref.tokens && steps[n].count == ref.count &&
+                  steps[n].next_draft == ref.next_draft, "healthy neighbor step mismatch");
+            compare_sampled_state(bat[n], ctrl[n], "healthy neighbor state");
+        }
+        std::printf("PASS sampled_mtp %s atomic rollback (neighbors 0 ULP)\n",
+                    post_trunk_nan ? "post-trunk NaN" : "pre-trunk mismatch");
+    }
+
+    // 5. VESPERFORGE_GLM_MTP_ASYNC_OBSERVE=1 observe followed immediately by draft_sampled.
+    {
+        constexpr int past = 2051;
+        constexpr int context = 2200;
+        constexpr uint32_t tok = 55;
+        auto make_head = [&] {
+            glm_mtp::State st(context);
+            st.cache = seed_layer_cache(glm::layers, past, context, 18100u, true);
+            st.pending = random_bf16({1, glm::hidden}, 18200u, 0.2f);
+            mx::eval(*st.pending);
+            mx::synchronize();
+            return st;
+        };
+        const auto raw = random_bf16({8, glm::hidden}, 18300u, 0.2f);
+        const auto emb_seq = random_bf16({8, glm::hidden}, 18400u, 0.2f);
+        mx::eval(raw, emb_seq);
+        mx::synchronize();
+        const auto p = make_params(0x8811u, past + 9, 0.8f, 32, 0.9f, 0.0f, false);
+        const glm_schedule::Decode d_sched(verify_flags, 8);
+
+        auto st_async = make_head();
+        setenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", "1", 1);
+        glm_mtp::observe(model.weights, st_async, raw, emb_seq, tok);
+        const uint32_t d_async = glm_mtp::draft_sampled(
+            model.weights, model.nextn, st_async, tok, embed({&tok, 1}), p, {}, {}, d_sched);
+
+        auto st_sync = make_head();
+        setenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE", "0", 1);
+        glm_mtp::observe(model.weights, st_sync, raw, emb_seq, tok);
+        const uint32_t d_sync = glm_mtp::draft_sampled(
+            model.weights, model.nextn, st_sync, tok, embed({&tok, 1}), p, {}, {}, d_sched);
+        unsetenv("VESPERFORGE_GLM_MTP_ASYNC_OBSERVE");
+
+        check(d_async == d_sync, "async observe draft_sampled token mismatch");
+        check(st_async.sampled_draft.has_value() && st_sync.sampled_draft.has_value(),
+              "async observe sampled_draft missing");
+        compare_bits(st_async.sampled_draft->q_probs, st_sync.sampled_draft->q_probs,
+                     "async observe draft_sampled q_probs");
+        std::printf("PASS sampled_mtp ASYNC_OBSERVE=1 zero-race parity\n");
+    }
+
+    unsetenv("VESPERFORGE_GLM_MTP_VERIFY_DONATION");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3810,6 +4249,11 @@ int main(int argc, char** argv) {
         auto model = build_synthetic_model();
         test_batch_mtp_nonfinite(model);
         if (argc == 2 && std::string_view(argv[1]) == "mtp-nonfinite") {
+            return 0;
+        }
+        test_batch_sampled_mtp(model);
+        if (argc == 2 && std::string_view(argv[1]) == "sampled-mtp") {
+            std::printf("ALL PASSED\n");
             return 0;
         }
         test_inflight_draft(model);

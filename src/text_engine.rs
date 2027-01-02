@@ -9229,6 +9229,15 @@ mod tests {
     }
 
     #[test]
+    fn glm53_sampled_mtp_plan_stays_exact() {
+        let auto_plan = try_lane_plan(ModelKind::Glm53, PrecisionMode::Auto, 4096, 4).unwrap();
+        assert!(auto_plan.for_sampled_decode().for_decode().is_exact());
+        assert!(auto_plan.for_sampled_decode().allows_mtp(ModelKind::Glm53));
+        let exact_plan = try_lane_plan(ModelKind::Glm53, PrecisionMode::Exact, 4096, 4).unwrap();
+        assert!(exact_plan.for_sampled_decode().for_decode().is_exact());
+    }
+
+    #[test]
     fn sampled_mtp_scheduling_and_fallback_guards() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;

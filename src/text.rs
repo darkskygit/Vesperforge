@@ -1752,7 +1752,10 @@ impl TextModel {
     pub fn supports_sampled_mtp(&self) -> bool {
         matches!(
             self.kind,
-            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27
+            ModelKind::FlashNext
+                | ModelKind::Qwen4Moe35B
+                | ModelKind::Qwen27
+                | ModelKind::Glm53
         )
     }
 
@@ -5521,11 +5524,30 @@ impl TextModel {
                 "batched sampled MTP verification requires 1 to 4 sessions".into(),
             ));
         }
+        let glm_flags = if self.kind == ModelKind::Glm53 {
+            let flags = lanes[0]
+                .0
+                .glm_decode_schedule
+                .ok_or_else(|| TextError::other("GLM NextN lanes need a decode schedule".into()))?;
+            if lanes.iter().any(|(session, _, _, _, _)| session.glm_decode_schedule != Some(flags))
+            {
+                return Err(TextError::other(
+                    "GLM NextN lanes must use one decode schedule".into(),
+                ));
+            }
+            Some(flags)
+        } else {
+            None
+        };
+        let overflow = || TextError::context_limit("text position overflow".into());
         let mut rows = Vec::with_capacity(lanes.len());
+        let mut positions = Vec::with_capacity(lanes.len());
         let mut seen_bufs: Vec<Option<Vec<u32>>> = Vec::with_capacity(lanes.len());
         let mut params_list = Vec::with_capacity(lanes.len());
         for (session, token, draft, max_rows, spec) in lanes.iter() {
-            if !std::ptr::eq(session.model, self) || session.glm_decode_schedule.is_some() {
+            if !std::ptr::eq(session.model, self)
+                || (glm_flags.is_none() && session.glm_decode_schedule.is_some())
+            {
                 return Err(TextError::other(
                     "sampled MTP batch lanes must belong to one supported model".into(),
                 ));
@@ -5550,6 +5572,22 @@ impl TextModel {
                 ));
             }
             let lane_rows = session.verify_rows(*max_rows)?;
+            let position = if glm_flags.is_some() {
+                session.check_glm_nextn_plan()?;
+                let end = session.consumed.checked_add(2).ok_or_else(overflow)?;
+                if end > session.context_len {
+                    return Err(TextError::context_limit(format!(
+                        "text input exceeds session context length {}",
+                        session.context_len
+                    )));
+                }
+                i32::try_from(session.consumed)
+                    .ok()
+                    .filter(|p| p.checked_add(2).is_some())
+                    .ok_or_else(overflow)?
+            } else {
+                session.next_position
+            };
             session.check_ids(&[*token, *draft], session.consumed)?;
             let abs_pos = session.consumed as u64 + 1;
             let seen0 = (spec.presence_penalty != 0.0).then(|| session.build_seen_with_token(*token));
@@ -5560,6 +5598,7 @@ impl TextModel {
                 seen0.as_deref().map(<[u32]>::len),
             )?;
             rows.push(lane_rows);
+            positions.push(position);
             seen_bufs.push(seen0);
             params_list.push(params);
         }
@@ -5572,16 +5611,17 @@ impl TextModel {
         let inputs: Vec<NativeSampledMtpLane> = lanes
             .iter()
             .zip(&rows)
+            .zip(&positions)
             .zip(&params_list)
             .zip(&seen_bufs)
-            .map(|((((session, token, draft, _, _), lane_rows), params), seen0)| {
+            .map(|(((((session, token, draft, _, _), lane_rows), position), params), seen0)| {
                 let (seen_ptr, seen_words) =
                     seen0.as_deref().map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
                 NativeSampledMtpLane {
                     session: session.native.as_ptr(),
                     tok0: *token,
                     draft1: *draft,
-                    position: session.next_position,
+                    position: *position,
                     max_rows: *lane_rows as u32,
                     sample: *params,
                     seen0: seen_ptr,
@@ -5593,16 +5633,31 @@ impl TextModel {
         for (session, _, _, _, _) in lanes.iter_mut() {
             session.ready = false;
         }
-        native_call(|err, cap| unsafe {
-            vf_text_verify_mtp2_sampled_batch(
-                inputs.as_ptr(),
-                inputs.len(),
-                Plan::EXACT.bits(),
-                steps.as_mut_ptr(),
-                err,
-                cap,
-            )
-        })?;
+        if let Some(flags) = glm_flags {
+            native_call(|err, cap| unsafe {
+                vf_glm_verify_mtp2_sampled_batch_p(
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    Plan::EXACT.bits(),
+                    steps.as_mut_ptr(),
+                    flags,
+                    crate::glm53::decode_async_interval(),
+                    err,
+                    cap,
+                )
+            })?;
+        } else {
+            native_call(|err, cap| unsafe {
+                vf_text_verify_mtp2_sampled_batch(
+                    inputs.as_ptr(),
+                    inputs.len(),
+                    Plan::EXACT.bits(),
+                    steps.as_mut_ptr(),
+                    err,
+                    cap,
+                )
+            })?;
+        }
         Ok(lanes
             .iter_mut()
             .zip(steps)
@@ -8339,7 +8394,7 @@ impl TextSession<'_> {
         spec: &SamplingSpec,
         mask: Option<&[u32]>,
     ) -> Result<u32, TextError> {
-        if !self.model.supports_sampled_mtp() || self.glm_decode_schedule.is_some() {
+        if !self.model.supports_sampled_mtp() {
             return Err(TextError::other(
                 "sampled MTP drafting is unsupported for this model".into(),
             ));
@@ -8362,20 +8417,40 @@ impl TextSession<'_> {
         let (seen_ptr, seen_words) =
             seen0.as_deref().map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
         let mut draft = 0;
-        native_call(|err, cap| unsafe {
-            vf_text_mtp_draft_sampled(
-                self.native.as_ptr(),
-                token,
-                &params,
-                mask_ptr,
-                mask_words,
-                seen_ptr,
-                seen_words,
-                &mut draft,
-                err,
-                cap,
-            )
-        })?;
+        if let Some(flags) = self.glm_decode_schedule {
+            self.check_glm_nextn_plan()?;
+            native_call(|err, cap| unsafe {
+                vf_glm_mtp_draft_sampled_p(
+                    self.native.as_ptr(),
+                    token,
+                    &params,
+                    mask_ptr,
+                    mask_words,
+                    seen_ptr,
+                    seen_words,
+                    &mut draft,
+                    flags,
+                    crate::glm53::decode_async_interval(),
+                    err,
+                    cap,
+                )
+            })?;
+        } else {
+            native_call(|err, cap| unsafe {
+                vf_text_mtp_draft_sampled(
+                    self.native.as_ptr(),
+                    token,
+                    &params,
+                    mask_ptr,
+                    mask_words,
+                    seen_ptr,
+                    seen_words,
+                    &mut draft,
+                    err,
+                    cap,
+                )
+            })?;
+        }
         Ok(draft)
     }
 
@@ -8389,7 +8464,7 @@ impl TextSession<'_> {
         spec: &SamplingSpec,
         constraint: Option<&mut crate::grammar::Constraint>,
     ) -> Result<MtpStep, TextError> {
-        if !self.model.supports_sampled_mtp() || self.glm_decode_schedule.is_some() {
+        if !self.model.supports_sampled_mtp() {
             return Err(TextError::other(
                 "sampled MTP verification is unsupported for this model".into(),
             ));
@@ -8428,24 +8503,52 @@ impl TextSession<'_> {
         let mut oracle_state = working.as_mut().map(|c| GrammarOracleState { constraint: c });
         let oracle = oracle_state.as_mut().map(make_grammar_oracle);
         let oracle_ptr = oracle.as_ref().map_or(std::ptr::null(), |o| o as *const _);
-        self.ready = false;
-        native_call(|err, cap| unsafe {
-            vf_text_verify_mtp2_sampled(
-                self.native.as_ptr(),
-                token,
-                draft,
-                self.next_position,
-                rows as u32,
-                &params,
-                seen_ptr,
-                seen_words,
-                oracle_ptr,
-                plan.bits(),
-                &mut step,
-                err,
-                cap,
-            )
-        })?;
+        if let Some(flags) = self.glm_decode_schedule {
+            self.check_glm_nextn_plan()?;
+            let consumed = i32::try_from(self.consumed)
+                .ok()
+                .filter(|p| p.checked_add(2).is_some())
+                .ok_or_else(|| TextError::context_limit("text position overflow".into()))?;
+            self.ready = false;
+            native_call(|err, cap| unsafe {
+                vf_glm_verify_mtp2_sampled_p(
+                    self.native.as_ptr(),
+                    token,
+                    draft,
+                    consumed,
+                    rows as u32,
+                    &params,
+                    seen_ptr,
+                    seen_words,
+                    oracle_ptr,
+                    plan.bits(),
+                    &mut step,
+                    flags,
+                    crate::glm53::decode_async_interval(),
+                    err,
+                    cap,
+                )
+            })?;
+        } else {
+            self.ready = false;
+            native_call(|err, cap| unsafe {
+                vf_text_verify_mtp2_sampled(
+                    self.native.as_ptr(),
+                    token,
+                    draft,
+                    self.next_position,
+                    rows as u32,
+                    &params,
+                    seen_ptr,
+                    seen_words,
+                    oracle_ptr,
+                    plan.bits(),
+                    &mut step,
+                    err,
+                    cap,
+                )
+            })?;
+        }
         let count = step.count as usize;
         if count > 0 {
             if spec.presence_penalty != 0.0 {
@@ -11336,6 +11439,47 @@ unsafe extern "C" {
         draft: u32,
         consumed: i32,
         step: *mut NativeMtpStep,
+        flags: u32,
+        interval: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_mtp_draft_sampled_p(
+        session: *mut c_void,
+        token: u32,
+        sample: *const SampleParams,
+        mask: *const u32,
+        mask_words: usize,
+        seen: *const u32,
+        seen_words: usize,
+        draft: *mut u32,
+        flags: u32,
+        interval: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_verify_mtp2_sampled_p(
+        session: *mut c_void,
+        tok0: u32,
+        draft1: u32,
+        consumed: i32,
+        max_rows: u32,
+        sample: *const SampleParams,
+        seen0: *const u32,
+        seen0_words: usize,
+        grammar: *const NativeGreedyGrammarOracle,
+        plan: u32,
+        step: *mut NativeMtpStep,
+        flags: u32,
+        interval: u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_glm_verify_mtp2_sampled_batch_p(
+        lanes: *const NativeSampledMtpLane,
+        count: usize,
+        plan: u32,
+        steps: *mut NativeMtpStep,
         flags: u32,
         interval: u32,
         error: *mut c_char,
@@ -22828,5 +22972,122 @@ mod tests {
             session.mtp_draft(1).unwrap_err().to_string(),
             "GLM NextN requires an exact precision plan"
         );
+    }
+
+    #[test]
+    fn glm_sampled_mtp_support_and_plan_guards() {
+        let mut glm = head_test_model(ModelKind::Glm53);
+        glm.mtp = true;
+        assert!(glm.supports_sampled_mtp());
+        assert!(!head_test_model(ModelKind::Bailing).supports_sampled_mtp());
+        assert!(!head_test_model(ModelKind::DeepSeek41).supports_sampled_mtp());
+
+        let sampled = SamplingSpec {
+            temperature: 0.7,
+            ..Default::default()
+        };
+        let greedy = SamplingSpec::default();
+        let mut s0 = glm.session(16).unwrap();
+        s0.ready = true;
+        assert!(s0.mtp_draft_sampled(1, &greedy, None).is_err());
+        assert!(s0.mtp_verify_sampled(1, 2, 4, &greedy, None).is_err());
+
+        s0.set_plan(Plan::C_VERIFY_NAX_QMV).unwrap();
+        assert_eq!(
+            s0.mtp_draft_sampled(1, &sampled, None).unwrap_err().to_string(),
+            "GLM NextN requires an exact precision plan"
+        );
+        assert_eq!(
+            s0.mtp_verify_sampled(1, 2, 4, &sampled, None).unwrap_err().to_string(),
+            "GLM NextN requires an exact precision plan"
+        );
+
+        s0.set_plan(Plan::EXACT).unwrap();
+        s0.glm_decode_schedule = Some(7);
+        let mut s1 = glm.session(16).unwrap();
+        s1.ready = true;
+        s1.glm_decode_schedule = Some(5);
+        assert_eq!(
+            glm.mtp_verify_sampled_batch(&mut [
+                (&mut s0, 1, 2, 4, &sampled),
+                (&mut s1, 1, 2, 4, &sampled),
+            ])
+            .unwrap_err()
+            .to_string(),
+            "GLM NextN lanes must use one decode schedule"
+        );
+
+        s1.glm_decode_schedule = Some(7);
+        s1.consumed = 15;
+        assert_eq!(
+            glm.mtp_verify_sampled_batch(&mut [
+                (&mut s0, 1, 2, 4, &sampled),
+                (&mut s1, 1, 2, 4, &sampled),
+            ])
+            .unwrap_err()
+            .kind(),
+            TextErrorKind::ContextLimit
+        );
+
+        // Reject non-exact precision plans directly at the GLM sampled C ABI boundary.
+        let params = s0.validate_sampling_inputs(&sampled, 1, None, None).unwrap();
+        let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
+        let lane = NativeSampledMtpLane {
+            session: s0.native.as_ptr(),
+            tok0: 1,
+            draft1: 2,
+            position: 1,
+            max_rows: 2,
+            sample: params,
+            seen0: std::ptr::null(),
+            seen0_words: 0,
+        };
+        for bad_plan in [
+            Plan::C_VERIFY_NAX_QMV,
+            Plan::C_VERIFY_NAX_SDPA,
+            Plan::C_VERIFY_NAX_QMV.union(Plan::C_VERIFY_NAX_SDPA),
+        ] {
+            let err_single = native_call(|err, cap| unsafe {
+                vf_glm_verify_mtp2_sampled_p(
+                    s0.native.as_ptr(),
+                    1,
+                    2,
+                    1,
+                    2,
+                    &params,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    bad_plan.bits(),
+                    &mut step,
+                    7,
+                    8,
+                    err,
+                    cap,
+                )
+            })
+            .unwrap_err();
+            assert!(
+                err_single.to_string().contains("exact precision plan"),
+                "unexpected single error: {err_single}"
+            );
+            let err_batch = native_call(|err, cap| unsafe {
+                vf_glm_verify_mtp2_sampled_batch_p(
+                    &lane,
+                    1,
+                    bad_plan.bits(),
+                    &mut step,
+                    7,
+                    8,
+                    err,
+                    cap,
+                )
+            })
+            .unwrap_err();
+            assert!(
+                err_batch.to_string().contains("exact precision plan"),
+                "unexpected batch error: {err_batch}"
+            );
+        }
     }
 }

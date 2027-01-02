@@ -14424,6 +14424,137 @@ extern "C" int vf_glm_verify_mtp2_batch_p(const vf::MtpLane* lanes, size_t count
     });
 }
 
+extern "C" int vf_glm_mtp_draft_sampled_p(void* session, uint32_t token,
+                                          const vf::sampling::Params* sample,
+                                          const uint32_t* mask, size_t mask_words,
+                                          const uint32_t* seen, size_t seen_words,
+                                          uint32_t* draft, uint32_t flags, uint32_t interval,
+                                          char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!session || !sample || !draft || !interval) {
+            throw std::invalid_argument("invalid GLM NextN sampled draft");
+        }
+        auto& state = *static_cast<vf::Session*>(session);
+        const auto& model = state.model;
+        if (!state.glm_mtp_state || !model.glm_nextn || token >= vf::glm53::vocabulary) {
+            throw std::invalid_argument("invalid GLM NextN sampled draft");
+        }
+        vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
+                                                    vf::precision::Phase::decode,
+                                                    nullptr, 1, &state));
+        std::optional<vf::mx::config::ScopedUpdate> tf32;
+        vf::glm_exact_fp32_scope(tf32);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 1, false);
+        const vf::glm_schedule::Decode schedule(flags, interval);
+        const std::span<const uint32_t> mask_span{mask, mask ? mask_words : 0};
+        const std::span<const uint32_t> seen_span{seen, seen ? seen_words : 0};
+        *draft = vf::glm_mtp::draft_sampled(
+            model.weights, *model.glm_nextn, *state.glm_mtp_state, token,
+            vf::glm_embedding(model, {&token, 1}), *sample, mask_span, seen_span, schedule);
+    });
+}
+
+extern "C" int vf_glm_verify_mtp2_sampled_p(void* session, uint32_t tok0, uint32_t draft1,
+                                            int32_t consumed, uint32_t max_rows,
+                                            const vf::sampling::Params* sample,
+                                            const uint32_t* seen0, size_t seen0_words,
+                                            const vf::GreedyGrammarOracle* grammar, uint32_t plan,
+                                            vf::MtpStep* step, uint32_t flags, uint32_t interval,
+                                            char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!session || !sample || !step || !interval) {
+            throw std::invalid_argument("invalid GLM NextN sampled verification");
+        }
+        if (plan != vf::precision::exact) {
+            throw std::invalid_argument("GLM NextN sampled verification requires exact precision plan");
+        }
+        auto& state = *static_cast<vf::Session*>(session);
+        const auto& model = state.model;
+        if (!model.glm || !model.glm_nextn || !state.glm_mtp_state) {
+            throw std::invalid_argument("invalid GLM NextN sampled verification");
+        }
+        vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
+                                                    vf::precision::Phase::decode,
+                                                    nullptr, 1, &state));
+        std::optional<vf::mx::config::ScopedUpdate> tf32;
+        vf::glm_exact_fp32_scope(tf32);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 2, false);
+        vf::glm_schedule::Decode schedule(flags, interval);
+        std::vector<uint32_t> stops = model.glm_mtp_eos;
+        stops.insert(stops.end(), state.stop_ids.begin(), state.stop_ids.end());
+        const std::span<const uint32_t> seen_span{seen0, seen0 ? seen0_words : 0};
+        const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+        const auto out = vf::glm_mtp::verify_mtp2_sampled(
+            model.weights, *model.glm, *model.glm_nextn, state.glm, *state.glm_mtp_state,
+            tok0, draft1, consumed, state.context_len, max_rows, *sample, seen_span, stops,
+            schedule,
+            [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); },
+            has_grammar ? grammar : nullptr);
+        *step = {{out.tokens[0], out.tokens[1]}, out.count, out.next_draft};
+    });
+}
+
+extern "C" int vf_glm_verify_mtp2_sampled_batch_p(const vf::SampledMtpLane* lanes, size_t count,
+                                                  uint32_t plan, vf::MtpStep* steps,
+                                                  uint32_t flags, uint32_t interval,
+                                                  char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!lanes || count == 0 || count > 4 || !steps || !interval || !lanes[0].session) {
+            throw std::invalid_argument("invalid GLM NextN batch sampled verification");
+        }
+        if (plan != vf::precision::exact) {
+            throw std::invalid_argument("GLM NextN sampled verification requires exact precision plan");
+        }
+        const auto& model = lanes[0].session->model;
+        if (!model.glm || !model.glm_nextn) {
+            throw std::invalid_argument("invalid GLM NextN model");
+        }
+        for (size_t n = 0; n < count; ++n) {
+            if (lanes[n].max_rows < 2) {
+                throw std::invalid_argument("GLM NextN MTP verification needs room for two rows");
+            }
+            if (!lanes[n].session || &lanes[n].session->model != &model ||
+                !lanes[n].session->glm_mtp_state ||
+                std::any_of(lanes, lanes + n, [&](const vf::SampledMtpLane& earlier) {
+                    return earlier.session == lanes[n].session;
+                })) {
+                throw std::invalid_argument("invalid GLM NextN batch lane");
+            }
+        }
+        vf::precision::Scope exact(vf::call_context(&model, vf::precision::exact,
+                                                    vf::precision::Phase::decode,
+                                                    nullptr, count, lanes[0].session));
+        std::optional<vf::mx::config::ScopedUpdate> tf32;
+        vf::glm_exact_fp32_scope(tf32);
+        const vf::DecodeHotWeightsScope hot(model.weights, true, 2 * count, false);
+        vf::glm_schedule::Decode schedule(flags, interval);
+        std::vector<vf::glm_mtp::BatchSampledVerifyLane> batch_lanes;
+        batch_lanes.reserve(count);
+        std::vector<std::vector<uint32_t>> lane_stops(count);
+        for (size_t n = 0; n < count; ++n) {
+            auto& s = *lanes[n].session;
+            lane_stops[n] = model.glm_mtp_eos;
+            lane_stops[n].insert(lane_stops[n].end(), s.stop_ids.begin(), s.stop_ids.end());
+            const std::span<const uint32_t> seen_span{
+                lanes[n].seen0, lanes[n].seen0 ? lanes[n].seen0_words : 0};
+            batch_lanes.push_back({s.glm, &*s.glm_mtp_state, lanes[n].tok0, lanes[n].draft1,
+                                   lanes[n].position, s.context_len, lanes[n].max_rows,
+                                   lanes[n].sample, seen_span, lane_stops[n]});
+        }
+        size_t active_width = 0;
+        const auto out = vf::glm_mtp::verify_mtp2_sampled_batch(
+            model.weights, *model.glm, *model.glm_nextn, batch_lanes, schedule,
+            [&](std::span<const uint32_t> ids) { return vf::glm_embedding(model, ids); },
+            &active_width);
+        for (size_t n = 0; n < count; ++n) {
+            steps[n] = {{out[n].tokens[0], out[n].tokens[1]}, out[n].count, out[n].next_draft};
+        }
+        if (active_width > 0) {
+            ++vf::mtp_batch_steps_by_width[active_width];
+        }
+    });
+}
+
 // drafts, verify_steps, accepted, committed, folded_rows, draft_rows, valid, norm_repairs.
 extern "C" void vf_text_mtp_stats(const void* handle, uint64_t* out) noexcept {
     const auto& session = *static_cast<const vf::Session*>(handle);

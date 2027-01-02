@@ -28,6 +28,19 @@ struct BatchVerifyLane {
     std::span<const uint32_t> eos;
 };
 
+struct BatchSampledVerifyLane {
+    std::span<glm53::Cache> cache;
+    State* state;
+    uint32_t tok0;
+    uint32_t draft1;
+    int position;
+    int context;
+    uint32_t max_rows;
+    sampling::Params sample;
+    std::span<const uint32_t> seen0;
+    std::span<const uint32_t> eos;
+};
+
 namespace detail {
 
 inline glm_kda_decode::Inputs batch_kda_project(
@@ -517,38 +530,16 @@ inline void prime_batch(const Weights& w, std::span<const BatchVerifyLane> lanes
     glm53::append_pools_lanes(w, indexer, keys_all, gate_all, fold_caches, 1);
 }
 
-template<class Embed>
-inline void draft_batch(const Weights& w, Parameters& params,
-                        std::span<const BatchVerifyLane> lanes,
-                        std::span<const bool> eval_state,
-                        std::span<const size_t> draft_indices,
-                        std::span<const uint32_t> draft_tokens,
-                        const glm_schedule::Decode& schedule, Embed&& embed,
-                        std::span<uint32_t> proposals) {
+inline Array draft_batch_logits(const Weights& w, Parameters& params,
+                                std::span<const BatchVerifyLane> lanes,
+                                std::span<const size_t> draft_indices,
+                                const Array& embeddings,
+                                const glm_schedule::Decode& schedule) {
     using namespace glm53;
     const size_t count = draft_indices.size();
-    if (count == 0) {
-        std::vector<Array> roots;
-        for (size_t n = 0; n < lanes.size(); ++n) {
-            if (eval_state[n]) {
-                retain_cache(lanes[n].state->cache, roots, nullptr);
-            }
-        }
-        if (!roots.empty()) {
-            mx::eval(std::move(roots));
-        }
-        return;
-    }
-
-    auto embeddings = embed(draft_tokens);
     const int d_rows = static_cast<int>(count);
-    if (embeddings.shape() != mx::Shape{d_rows, hidden} || embeddings.dtype() != mx::bfloat16) {
-        throw std::runtime_error("GLM NextN batch draft requires BF16 embedding rows");
-    }
-
     if (count == 1) {
         const size_t n = draft_indices[0];
-        const uint32_t tok = draft_tokens[0];
         auto& st = *lanes[n].state;
         auto x = fuse(w, *st.pending, embeddings);
         auto branch = norm(w, x, "input_layernorm");
@@ -556,19 +547,7 @@ inline void draft_batch(const Weights& w, Parameters& params,
             attention, branch, st.cache, schedule.defer_sparse(), 1, true);
         x = x + moe(w, prefix + "mlp", norm(w, x, "post_attention_layernorm"),
                     layer, false, st.cache.decode_moe, &schedule);
-        auto pick = mx::argmax(w.linear(norm(w, x, "shared_head.norm"), "lm_head"), 1);
-        std::vector<Array> roots{pick};
-        for (size_t m = 0; m < lanes.size(); ++m) {
-            if (m == n || eval_state[m]) {
-                retain_cache(lanes[m].state->cache, roots, nullptr);
-            }
-        }
-        mx::eval(std::move(roots));
-        proposals[n] = pick.template item<uint32_t>();
-        st.drafted_input = tok;
-        ++st.stats.drafts;
-        ++st.stats.draft_rows;
-        return;
+        return w.linear(norm(w, x, "shared_head.norm"), "lm_head");
     }
 
     std::vector<Array> pending_rows;
@@ -797,8 +776,40 @@ inline void draft_batch(const Weights& w, Parameters& params,
 
     auto ffn_in = norm(w, x, "post_attention_layernorm");
     x = x + batch_moe_rows(w, prefix + "mlp", ffn_in, *moe_states[0], moe_states, layer, schedule);
-    auto logits = batch_linear(
+    return batch_linear(
         w, "lm_head", norm(w, x, "shared_head.norm"), ProjectionFamily::head);
+}
+
+template<class Embed>
+inline void draft_batch(const Weights& w, Parameters& params,
+                        std::span<const BatchVerifyLane> lanes,
+                        std::span<const bool> eval_state,
+                        std::span<const size_t> draft_indices,
+                        std::span<const uint32_t> draft_tokens,
+                        const glm_schedule::Decode& schedule, Embed&& embed,
+                        std::span<uint32_t> proposals) {
+    using namespace glm53;
+    const size_t count = draft_indices.size();
+    if (count == 0) {
+        std::vector<Array> roots;
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            if (eval_state[n]) {
+                retain_cache(lanes[n].state->cache, roots, nullptr);
+            }
+        }
+        if (!roots.empty()) {
+            mx::eval(std::move(roots));
+        }
+        return;
+    }
+
+    auto embeddings = embed(draft_tokens);
+    const int d_rows = static_cast<int>(count);
+    if (embeddings.shape() != mx::Shape{d_rows, hidden} || embeddings.dtype() != mx::bfloat16) {
+        throw std::runtime_error("GLM NextN batch draft requires BF16 embedding rows");
+    }
+
+    auto logits = draft_batch_logits(w, params, lanes, draft_indices, embeddings, schedule);
     auto picks = mx::argmax(logits, 1);
 
     std::vector<Array> roots{picks};
@@ -815,6 +826,82 @@ inline void draft_batch(const Weights& w, Parameters& params,
         auto& st = *lanes[n].state;
         proposals[n] = picked[d];
         st.drafted_input = draft_tokens[d];
+        st.sampled_draft.reset();
+        ++st.stats.drafts;
+        ++st.stats.draft_rows;
+    }
+}
+
+template<class Embed>
+inline void draft_sampled_batch(const Weights& w, Parameters& params,
+                                std::span<const BatchVerifyLane> lanes,
+                                std::span<const bool> eval_state,
+                                std::span<const size_t> draft_indices,
+                                std::span<const uint32_t> draft_tokens,
+                                std::span<const sampling::Params> draft_params,
+                                std::span<const std::span<const uint32_t>> draft_seen,
+                                std::span<const Mark> head_before,
+                                std::span<const Stats> committed_stats,
+                                const glm_schedule::Decode& schedule, Embed&& embed,
+                                std::span<uint32_t> proposals) {
+    using namespace glm53;
+    const size_t count = draft_indices.size();
+    if (count == 0) {
+        std::vector<Array> roots;
+        for (size_t n = 0; n < lanes.size(); ++n) {
+            if (eval_state[n]) {
+                retain_cache(lanes[n].state->cache, roots, nullptr);
+            }
+        }
+        if (!roots.empty()) {
+            mx::eval(std::move(roots));
+        }
+        return;
+    }
+
+    auto embeddings = embed(draft_tokens);
+    const int d_rows = static_cast<int>(count);
+    if (embeddings.shape() != mx::Shape{d_rows, hidden} || embeddings.dtype() != mx::bfloat16) {
+        throw std::runtime_error("GLM NextN batch sampled draft requires BF16 embedding rows");
+    }
+
+    auto logits = draft_batch_logits(w, params, lanes, draft_indices, embeddings, schedule);
+    std::vector<sampling::SampleDraftResult> drafted;
+    drafted.reserve(count);
+    std::vector<Array> roots;
+    roots.reserve(count * 2 + lanes.size() * 4);
+    for (size_t d = 0; d < count; ++d) {
+        const int r = static_cast<int>(d);
+        auto row_scores = row_slice(logits, r, r + 1);
+        auto res = sampling::sample_draft_probs(row_scores, draft_params[d], {}, draft_seen[d]);
+        roots.push_back(res.readout);
+        roots.push_back(res.q_probs);
+        drafted.push_back(std::move(res));
+    }
+    for (size_t n = 0; n < lanes.size(); ++n) {
+        if (eval_state[n] ||
+            std::find(draft_indices.begin(), draft_indices.end(), n) != draft_indices.end()) {
+            retain_cache(lanes[n].state->cache, roots, nullptr);
+        }
+    }
+    mx::eval(std::move(roots));
+
+    for (size_t d = 0; d < count; ++d) {
+        const size_t n = draft_indices[d];
+        auto& st = *lanes[n].state;
+        const auto* out = drafted[d].readout.template data<uint32_t>();
+        if (!out[0]) {
+            restore(st, head_before[n]);
+            st.stats = committed_stats[n];
+            invalidate(st);
+            proposals[n] = no_draft;
+            continue;
+        }
+        const uint32_t picked = out[1];
+        proposals[n] = picked;
+        st.drafted_input = draft_tokens[d];
+        st.sampled_draft = SampledDraft{
+            std::move(drafted[d].q_probs), picked, draft_params[d].abs_pos};
         ++st.stats.drafts;
         ++st.stats.draft_rows;
     }
@@ -1407,6 +1494,7 @@ std::vector<Step> verify_mtp2_batch(
             const int last_row = static_cast<int>(2 * n + committed - 1);
             lane.state->pending = glm53::row_slice(rows.raw, last_row, last_row + 1);
             lane.state->drafted_input.reset();
+            lane.state->sampled_draft.reset();
             if (draft_next) {
                 draft_indices.push_back(n);
                 draft_tokens.push_back(current);
@@ -1440,6 +1528,388 @@ std::vector<Step> verify_mtp2_batch(
                 transaction::restore(lanes[n].cache[i], before[n][i]);
             }
             restore(*lanes[n].state, head_before[n]);
+        }
+        throw;
+    }
+}
+
+template<class Embed>
+std::vector<Step> verify_mtp2_sampled_batch(
+    Weights& w, glm53::Parameters& trunk, Parameters& params,
+    std::span<const BatchSampledVerifyLane> lanes,
+    glm_schedule::Decode& schedule, Embed&& embed,
+    size_t* active_width_out = nullptr) {
+    using namespace glm53;
+    const size_t width = lanes.size();
+    if (width == 0 || width > 4) {
+        throw std::invalid_argument("GLM NextN batch sampled verification needs 1 to 4 lanes");
+    }
+    if (width == 1) {
+        if (!lanes[0].state) {
+            throw std::invalid_argument("invalid GLM NextN batch lane state");
+        }
+        const auto& lane = lanes[0];
+        const auto& st = *lane.state;
+        const bool aligned = st.valid && st.pending && st.drafted_input == lane.tok0 &&
+            st.cache.latent.size() == lane.position && st.sampled_draft &&
+            st.sampled_draft->token == lane.draft1 &&
+            st.sampled_draft->abs_pos == lane.sample.abs_pos;
+        if (active_width_out) {
+            *active_width_out = aligned ? 1u : 0u;
+        }
+        return {verify_mtp2_sampled(
+            w, trunk, params, lane.cache, *lane.state, lane.tok0, lane.draft1,
+            lane.position, lane.context, lane.max_rows, lane.sample, lane.seen0,
+            lane.eos, schedule, std::forward<Embed>(embed), nullptr)};
+    }
+
+    if (mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("GLM NextN batch sampled verification requires GPU");
+    }
+    if (std::any_of(trunk.experts_ready.begin() + 3, trunk.experts_ready.end(),
+                    [](bool ready) { return !ready; })) {
+        throw std::logic_error("GLM NextN verification requires a prefilled trunk");
+    }
+    const size_t word_count = (static_cast<size_t>(vocabulary) + 31u) / 32u;
+    std::vector<Step> steps(width, {{0, 0}, 0, no_draft});
+    std::vector<size_t> active;
+    active.reserve(width);
+    for (size_t n = 0; n < width; ++n) {
+        const auto& lane = lanes[n];
+        if (!lane.state || lane.cache.size() != layers ||
+            std::any_of(lanes.begin(), lanes.begin() + n, [&](const auto& earlier) {
+                return earlier.cache.data() == lane.cache.data() || earlier.state == lane.state;
+            })) {
+            throw std::invalid_argument("invalid or duplicate GLM NextN batch lane");
+        }
+        if (lane.max_rows < 2) {
+            throw std::invalid_argument("GLM NextN sampled verification needs room for two rows");
+        }
+        if (!std::isfinite(lane.sample.temperature) || !(lane.sample.temperature > 0.0f) ||
+            !std::isfinite(lane.sample.presence_penalty)) {
+            throw std::invalid_argument("GLM NextN sampled verification requires finite sampling parameters");
+        }
+        if (lane.position < 1 || (lane.context > 0 && lane.position >= lane.context - 1) ||
+            lane.tok0 >= vocabulary || lane.draft1 >= vocabulary) {
+            throw std::invalid_argument("invalid GLM NextN batch sampled verification frontier");
+        }
+        const bool has_seen = (lane.sample.flags & sampling::flag_seen) != 0 &&
+            lane.sample.presence_penalty != 0.0f;
+        if (has_seen && lane.seen0.size() != word_count) {
+            throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+        }
+        for (int i = 0; i < layers; ++i) {
+            if (sparse(i) && (lane.cache[i].latent.size() != lane.position ||
+                              lane.cache[i].pools.size() != lane.position / pool_width)) {
+                throw std::logic_error("GLM NextN and trunk MLA positions disagree");
+            }
+        }
+        const auto& st = *lane.state;
+        if (!st.valid || !st.pending || st.drafted_input != lane.tok0 ||
+            st.cache.latent.size() != lane.position || !st.sampled_draft ||
+            st.sampled_draft->token != lane.draft1 ||
+            st.sampled_draft->abs_pos != lane.sample.abs_pos) {
+            invalidate(*lane.state);
+            steps[n] = {{0, 0}, 0, no_draft};
+            continue;
+        }
+        active.push_back(n);
+    }
+    if (active_width_out) {
+        *active_width_out = active.size();
+    }
+    if (active.empty()) {
+        return steps;
+    }
+    if (active.size() == 1) {
+        const size_t n = active[0];
+        const auto& lane = lanes[n];
+        steps[n] = verify_mtp2_sampled(
+            w, trunk, params, lane.cache, *lane.state, lane.tok0, lane.draft1,
+            lane.position, lane.context, lane.max_rows, lane.sample, lane.seen0,
+            lane.eos, schedule, std::forward<Embed>(embed), nullptr);
+        return steps;
+    }
+
+    const size_t active_width = active.size();
+    std::array<BatchVerifyLane, 4> active_views{};
+    std::vector<uint32_t> ids;
+    ids.reserve(2 * active_width);
+    std::vector<Array> q_probs;
+    q_probs.reserve(active_width);
+    for (size_t a = 0; a < active_width; ++a) {
+        const auto& lane = lanes[active[a]];
+        active_views[a] = {lane.cache, lane.state, lane.tok0, lane.draft1,
+                           lane.position, lane.context, lane.eos};
+        ids.push_back(lane.tok0);
+        ids.push_back(lane.draft1);
+        q_probs.push_back(lane.state->sampled_draft->q_probs);
+    }
+    const std::span<const BatchVerifyLane> active_span(active_views.data(), active_width);
+
+    auto input = embed(std::span<const uint32_t>(ids));
+    const int total_rows = static_cast<int>(2 * active_width);
+    if (input.shape() != mx::Shape{total_rows, hidden} || input.dtype() != mx::bfloat16) {
+        throw std::runtime_error("GLM NextN batch verification requires 2W BF16 embedding rows");
+    }
+
+    const bool verify_donation =
+        glm_mla_decode_sdpa::env_switch("VESPERFORGE_GLM_MTP_VERIFY_DONATION", false);
+    struct BankProbe {
+        const void* latent_ptr = nullptr;
+        int latent_cap = 0;
+        const void* pools_ptr = nullptr;
+        int pools_cap = 0;
+        mx::Dtype pools_dtype = mx::bfloat16;
+    };
+    std::vector<std::array<BankProbe, layers>> probes(verify_donation ? active_width : 0);
+    std::vector<TrunkMark> before(active_width), first(active_width);
+    std::vector<Mark> head_before;
+    head_before.reserve(active_width);
+    for (size_t a = 0; a < active_width; ++a) {
+        for (int i = 0; i < layers; ++i) {
+            before[a][i] = transaction::capture(active_views[a].cache[i]);
+            if (verify_donation && sparse(i)) {
+                if (const auto& lb = active_views[a].cache[i].latent.storage()) {
+                    probes[a][i].latent_ptr = lb->buffer().raw_ptr();
+                    probes[a][i].latent_cap = lb->shape(0);
+                }
+                if (const auto& pb = active_views[a].cache[i].pools.storage()) {
+                    probes[a][i].pools_ptr = pb->buffer().raw_ptr();
+                    probes[a][i].pools_cap = pb->shape(0);
+                    probes[a][i].pools_dtype = pb->dtype();
+                }
+            }
+        }
+        head_before.push_back(capture(*active_views[a].state));
+    }
+
+    try {
+        auto rows = detail::trunk_pairs_batch(w, trunk, active_span, input, schedule, first);
+        if (rows.scores.shape() != mx::Shape{total_rows, vocabulary}) {
+            throw std::runtime_error("invalid GLM NextN batch verification logits shape");
+        }
+
+        std::array<sampling::Params, 4> params0{};
+        std::array<bool, 4> has_seen{};
+        std::vector<Array> r0_list;
+        r0_list.reserve(active_width);
+        for (size_t a = 0; a < active_width; ++a) {
+            const auto& lane = lanes[active[a]];
+            has_seen[a] = (lane.sample.flags & sampling::flag_seen) != 0 &&
+                lane.sample.presence_penalty != 0.0f;
+            params0[a] = lane.sample;
+            params0[a].flags &= ~sampling::flag_mask;
+            if (!has_seen[a]) {
+                params0[a].flags &= ~sampling::flag_seen;
+            }
+            const auto seen0_span = has_seen[a] ? lane.seen0 : std::span<const uint32_t>{};
+            const int r = static_cast<int>(2 * a);
+            r0_list.push_back(sampling::rejection_verify_row0(
+                row_slice(rows.scores, r, r + 1), q_probs[a], lane.draft1,
+                params0[a], {}, seen0_span));
+        }
+
+        if (schedule.grouped()) {
+            schedule.readout_span(r0_list, rows.scores, rows.raw);
+        } else {
+            std::vector<Array> eval_list = r0_list;
+            eval_list.push_back(rows.scores);
+            eval_list.push_back(rows.raw);
+            mx::eval(std::move(eval_list));
+        }
+
+        if (verify_donation) {
+            for (size_t a = 0; a < active_width; ++a) {
+                for (int i = 0; i < layers; ++i) {
+                    if (!sparse(i)) {
+                        continue;
+                    }
+                    const auto& lb = active_views[a].cache[i].latent.storage();
+                    if (probes[a][i].latent_ptr &&
+                        probes[a][i].latent_cap >= active_views[a].position + 2 &&
+                        (!lb || lb->buffer().raw_ptr() != probes[a][i].latent_ptr)) {
+                        throw std::runtime_error(
+                            "GLM NextN batch verify copied a fixed-capacity MLA latent bank");
+                    }
+                    const auto& pb = active_views[a].cache[i].pools.storage();
+                    if (probes[a][i].pools_ptr && pb && pb->dtype() == probes[a][i].pools_dtype &&
+                        probes[a][i].pools_cap >= active_views[a].cache[i].pools.size() &&
+                        pb->buffer().raw_ptr() != probes[a][i].pools_ptr) {
+                        throw std::runtime_error(
+                            "GLM NextN batch verify copied a fixed-capacity MLA pool bank");
+                    }
+                }
+            }
+        }
+
+        std::array<bool, 4> lane_ok{};
+        std::array<bool, 4> lane_accepted{};
+        std::array<uint32_t, 4> emitted0{};
+        std::array<uint32_t, 4> emitted1{};
+        std::array<std::vector<uint32_t>, 4> seen1_bufs;
+        std::vector<size_t> r1_lanes;
+        std::vector<Array> r1_list;
+        r1_lanes.reserve(active_width);
+        r1_list.reserve(active_width);
+
+        for (size_t a = 0; a < active_width; ++a) {
+            const auto& lane = lanes[active[a]];
+            const auto* w0 = r0_list[a].data<uint32_t>();
+            lane_ok[a] = (w0[0] != 0u);
+            if (!lane_ok[a]) {
+                continue;
+            }
+            emitted0[a] = w0[2];
+            emitted1[a] = emitted0[a];
+            const bool is_stop = std::find(lane.eos.begin(), lane.eos.end(), emitted0[a]) != lane.eos.end();
+            lane_accepted[a] = (w0[1] != 0u) && !is_stop;
+            if (lane_accepted[a]) {
+                sampling::Params params1 = params0[a];
+                params1.abs_pos = lane.sample.abs_pos + 1u;
+                std::span<const uint32_t> seen1_span;
+                if (has_seen[a]) {
+                    seen1_bufs[a].assign(lane.seen0.begin(), lane.seen0.end());
+                    if ((lane.draft1 >> 5) < seen1_bufs[a].size()) {
+                        seen1_bufs[a][lane.draft1 >> 5] |= 1u << (lane.draft1 & 31u);
+                    }
+                    seen1_span = seen1_bufs[a];
+                }
+                const int r = static_cast<int>(2 * a + 1);
+                r1_lanes.push_back(a);
+                r1_list.push_back(sampling::sample_readout(
+                    row_slice(rows.scores, r, r + 1), {&params1, 1}, {}, seen1_span));
+            }
+        }
+        if (!r1_list.empty()) {
+            mx::eval(r1_list);
+            for (size_t k = 0; k < r1_lanes.size(); ++k) {
+                const size_t a = r1_lanes[k];
+                const auto* w1 = r1_list[k].data<uint32_t>();
+                if (!w1[0]) {
+                    lane_ok[a] = false;
+                    lane_accepted[a] = false;
+                } else {
+                    emitted1[a] = w1[1];
+                }
+            }
+        }
+
+        std::vector<size_t> accepted_indices;
+        std::vector<size_t> draft_indices;
+        std::vector<uint32_t> draft_tokens;
+        std::vector<sampling::Params> draft_params;
+        std::vector<std::vector<uint32_t>> draft_seen_bufs;
+        std::vector<std::span<const uint32_t>> draft_seen_spans;
+        std::array<bool, 4> eval_state{};
+        std::array<uint32_t, 4> lane_committed{};
+        std::array<uint32_t, 4> lane_current{};
+        std::array<Stats, 4> committed_stats{};
+        std::array<uint32_t, 4> proposals{no_draft, no_draft, no_draft, no_draft};
+
+        draft_seen_bufs.reserve(active_width);
+        for (size_t a = 0; a < active_width; ++a) {
+            const auto& lane = lanes[active[a]];
+            if (!lane_ok[a]) {
+                for (int i = 0; i < layers; ++i) {
+                    transaction::restore(active_views[a].cache[i], before[a][i]);
+                }
+                restore(*active_views[a].state, head_before[a]);
+                invalidate(*active_views[a].state);
+                steps[active[a]] = {{0, 0}, 0, no_draft};
+                continue;
+            }
+            const bool accepted = lane_accepted[a];
+            const uint32_t committed = accepted ? 2u : 1u;
+            const uint32_t current = accepted ? emitted1[a] : emitted0[a];
+            const bool is_stop = std::find(lane.eos.begin(), lane.eos.end(), current) != lane.eos.end();
+            const bool draft_next = !is_stop && (committed + 1u < lane.max_rows) &&
+                (lane.context <= 0 || lane.position + static_cast<int>(committed) < lane.context);
+
+            lane_committed[a] = committed;
+            lane_current[a] = current;
+
+            if (accepted) {
+                accepted_indices.push_back(a);
+                if (!draft_next) {
+                    eval_state[a] = true;
+                }
+            } else {
+                for (int i = 0; i < layers; ++i) {
+                    transaction::restore(active_views[a].cache[i], first[a][i]);
+                }
+            }
+
+            auto& st = *active_views[a].state;
+            const int last_row = static_cast<int>(2 * a + committed - 1u);
+            st.pending = row_slice(rows.raw, last_row, last_row + 1);
+            st.drafted_input.reset();
+            st.sampled_draft.reset();
+            ++st.stats.verify_steps;
+            st.stats.accepted += accepted;
+            st.stats.committed += committed;
+            committed_stats[a] = st.stats;
+
+            if (draft_next) {
+                sampling::Params params_next = params0[a];
+                params_next.abs_pos = lane.sample.abs_pos + static_cast<uint64_t>(committed);
+                draft_indices.push_back(a);
+                draft_tokens.push_back(current);
+                draft_params.push_back(params_next);
+                if (has_seen[a]) {
+                    std::vector<uint32_t> seen_next = accepted
+                        ? std::move(seen1_bufs[a])
+                        : std::vector<uint32_t>(lane.seen0.begin(), lane.seen0.end());
+                    if ((current >> 5) < seen_next.size()) {
+                        seen_next[current >> 5] |= 1u << (current & 31u);
+                    }
+                    draft_seen_bufs.push_back(std::move(seen_next));
+                    draft_seen_spans.push_back(draft_seen_bufs.back());
+                } else {
+                    draft_seen_spans.push_back({});
+                }
+            }
+        }
+
+        detail::prime_batch(w, active_span, accepted_indices, rows.raw, input);
+        try {
+            detail::draft_sampled_batch(
+                w, params, active_span, std::span<const bool>(eval_state.data(), active_width),
+                draft_indices, draft_tokens, draft_params, draft_seen_spans,
+                head_before, std::span<const Stats>(committed_stats.data(), active_width),
+                schedule, std::forward<Embed>(embed),
+                std::span<uint32_t>(proposals.data(), active_width));
+        } catch (...) {
+            for (const size_t a : draft_indices) {
+                restore(*active_views[a].state, head_before[a]);
+                active_views[a].state->stats = committed_stats[a];
+                invalidate(*active_views[a].state);
+                proposals[a] = no_draft;
+            }
+            for (size_t a = 0; a < active_width; ++a) {
+                if (eval_state[a]) {
+                    restore(*active_views[a].state, head_before[a]);
+                    active_views[a].state->stats = committed_stats[a];
+                    invalidate(*active_views[a].state);
+                    proposals[a] = no_draft;
+                }
+            }
+        }
+
+        for (size_t a = 0; a < active_width; ++a) {
+            if (!lane_ok[a]) {
+                continue;
+            }
+            steps[active[a]] = {{emitted0[a], lane_current[a]}, lane_committed[a], proposals[a]};
+        }
+        return steps;
+    } catch (...) {
+        schedule.roots().clear();
+        for (size_t a = 0; a < active_width; ++a) {
+            for (int i = 0; i < layers; ++i) {
+                transaction::restore(active_views[a].cache[i], before[a][i]);
+            }
+            restore(*active_views[a].state, head_before[a]);
         }
         throw;
     }

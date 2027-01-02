@@ -6842,6 +6842,7 @@ fn sampled_mtp_eligibility_and_width_gating() {
         precision::ModelKind::Qwen27,
         precision::ModelKind::Qwen4Moe35B,
         precision::ModelKind::FlashNext,
+        precision::ModelKind::Glm53,
     ] {
         assert!(sampled_mtp_eligible(
             kind,

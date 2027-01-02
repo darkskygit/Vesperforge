@@ -760,6 +760,7 @@ fn supports_sampled_mtp_spec(
             vesperforge::precision::ModelKind::Qwen27
                 | vesperforge::precision::ModelKind::Qwen4Moe35B
                 | vesperforge::precision::ModelKind::FlashNext
+                | vesperforge::precision::ModelKind::Glm53
         )
 }
 
@@ -13042,7 +13043,12 @@ mod multimodal_tests {
             ..Default::default()
         };
         let greedy_spec = SamplingSpec::default();
-        for kind in [ModelKind::Qwen27, ModelKind::Qwen4Moe35B, ModelKind::FlashNext] {
+        for kind in [
+            ModelKind::Qwen27,
+            ModelKind::Qwen4Moe35B,
+            ModelKind::FlashNext,
+            ModelKind::Glm53,
+        ] {
             assert!(supports_sampled_mtp_spec(kind, PrecisionMode::Auto, &sampled_spec));
             assert!(!supports_sampled_mtp_spec(kind, PrecisionMode::Exact, &sampled_spec));
             assert!(!supports_sampled_mtp_spec(kind, PrecisionMode::Auto, &greedy_spec));
@@ -13075,7 +13081,9 @@ mod multimodal_tests {
             .unwrap();
             assert!(!exact_mtp);
         }
-        assert!(!supports_sampled_mtp_spec(ModelKind::Glm53, PrecisionMode::Auto, &sampled_spec));
+        assert!(!supports_greedy_constrained_spec(ModelKind::Glm53, &greedy_spec));
+        assert!(!supports_sampled_mtp_spec(ModelKind::Bailing, PrecisionMode::Auto, &sampled_spec));
+        assert!(!supports_sampled_mtp_spec(ModelKind::DeepSeek41, PrecisionMode::Auto, &sampled_spec));
     }
 
     #[test]
