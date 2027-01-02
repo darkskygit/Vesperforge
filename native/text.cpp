@@ -14124,7 +14124,9 @@ extern "C" int vf_text_verify_mtp2_constrained(void* session, uint32_t tok0, uin
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, plan,
                                                     vf::precision::Phase::decode, nullptr, 1));
-        const bool candidate = (plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0;
+        const bool candidate = (plan & (vf::precision::c_verify_nax_qmv |
+                                        vf::precision::c_verify_nax_sdpa |
+                                        vf::precision::k_qwen27_rot4_kv)) != 0;
         if (candidate && !logits && !has_grammar) {
             const vf::MtpLane lane{&state, tok0, draft1, position, max_rows};
             if (state.flash_mtp) {
@@ -14203,8 +14205,9 @@ extern "C" int vf_text_verify_mtp2_sampled(void* session, uint32_t tok0, uint32_
         if (!sample || !step) {
             throw std::invalid_argument("sampled MTP verification requires sample parameters and output step");
         }
-        if ((plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0) {
-            throw std::invalid_argument("sampled MTP verification forbids greedy NAX decode flags");
+        if ((plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa |
+                     vf::precision::k_qwen27_rot4_kv)) != 0) {
+            throw std::invalid_argument("sampled MTP verification forbids lossy decode flags");
         }
         auto& state = *static_cast<vf::Session*>(session);
         vf::precision::Scope scope(vf::call_context(&state.model, plan,
@@ -14232,8 +14235,9 @@ extern "C" int vf_text_verify_mtp2_sampled_batch(const vf::SampledMtpLane* lanes
         if (!lanes || !steps || count < 1 || count > 4 || !lanes[0].session) {
             throw std::invalid_argument("sampled MTP batch requires 1 to 4 drafted sessions");
         }
-        if ((plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0) {
-            throw std::invalid_argument("sampled MTP verification forbids greedy NAX decode flags");
+        if ((plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa |
+                     vf::precision::k_qwen27_rot4_kv)) != 0) {
+            throw std::invalid_argument("sampled MTP verification forbids lossy decode flags");
         }
         const auto& model = lanes[0].session->model;
         vf::precision::Scope scope(vf::call_context(&model, plan,
@@ -15014,7 +15018,8 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
         const bool flash_family = !session.model.dense_27b && !session.model.glm &&
             !session.model.inkling2 && !session.model.deepseek &&
             !session.model.bailing && !session.model.ernie55 && !session.model.nemochonk;
-        const bool greedy_nax = (plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
+        const auto qwen27_plan = plan & ~vf::precision::k_qwen27_rot4_kv;
+        const bool greedy_nax = (qwen27_plan & ~vf::dflash2_nax_verify) == 0 && !(sample->temperature > 0.0f);
         const bool flash_greedy_qmv = flash_family && plan == vf::precision::c_verify_nax_qmv &&
             !(sample->temperature > 0.0f) && !has_grammar;
         const bool inkling2_greedy_sdpa = session.model.inkling2 &&
@@ -15024,7 +15029,8 @@ extern "C" int vf_text_session_dflash2_verify_step_constrained(
             throw std::invalid_argument("unsupported precision plan for constrained DFlash2 verification");
         }
         if (plan != vf::precision::exact &&
-            !(session.model.dense_27b && (plan == vf::precision::c_qwen_dflash_qmm || greedy_nax)) &&
+            !(session.model.dense_27b &&
+              (qwen27_plan == vf::precision::exact || qwen27_plan == vf::precision::c_qwen_dflash_qmm || greedy_nax)) &&
             !flash_greedy_qmv &&
             !inkling2_greedy_sdpa) {
             throw std::invalid_argument("unsupported precision plan for DFlash2 verification");
@@ -15087,12 +15093,14 @@ extern "C" int vf_text_dflash2_verify_qwen27_batch_constrained(
             throw std::invalid_argument("invalid Qwen27 DFlash2 batch arguments");
         }
         const auto* model = &lanes[0].session->model;
+        const auto qwen27_plan = plan & ~vf::precision::k_qwen27_rot4_kv;
         if (plan != vf::precision::exact &&
             (!model->dense_27b ||
-             (plan != vf::precision::c_qwen_dflash_qmm &&
-              plan != vf::precision::c_verify_nax_sdpa &&
-              plan != vf::precision::c_verify_nax_qmv &&
-              plan != vf::dflash2_nax_verify))) {
+             (qwen27_plan != vf::precision::exact &&
+              qwen27_plan != vf::precision::c_qwen_dflash_qmm &&
+              qwen27_plan != vf::precision::c_verify_nax_sdpa &&
+              qwen27_plan != vf::precision::c_verify_nax_qmv &&
+              qwen27_plan != vf::dflash2_nax_verify))) {
             throw std::invalid_argument("unsupported precision plan for Qwen27 DFlash2 verification");
         }
         vf::precision::Scope scope(vf::call_context(model, plan,

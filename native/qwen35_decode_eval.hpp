@@ -37,6 +37,15 @@ public:
                 roots_.push_back(**root);
             }
         }
+        if (cache.rot4) {
+            for (const auto* root : {&cache.rot4->sink_keys, &cache.rot4->sink_values,
+                                     &cache.rot4->k_packed, &cache.rot4->k_scale,
+                                     &cache.rot4->v_packed, &cache.rot4->v_scale}) {
+                if (*root) {
+                    roots_.push_back(**root);
+                }
+            }
+        }
     }
 
     void keep(const Array& root) {

@@ -35,6 +35,9 @@ inline constexpr Plan c_ds41_prefill = 1u << 22;
 inline constexpr Plan k_ds41_prefill_int8 = 1u << 10;
 inline constexpr Plan ds41_prefill_nax = c_ds41_prefill | k_ds41_prefill_int8;
 
+// K class: KV cache representation. Acts in both prefill and decode.
+inline constexpr Plan k_qwen27_rot4_kv = 1u << 8;
+
 inline constexpr Plan c_mask = 0x0070'00ffu;
 inline constexpr Plan k_mask = 0x0000'0f00u;
 inline constexpr Plan w_mask = 0x000f'f000u;
@@ -44,7 +47,8 @@ inline constexpr Plan prefill_only = c_bailing_prefill |
     c_ernie55_prefill | c_ds41_prefill | k_ds41_prefill_int8;
 inline constexpr Plan known =
     c_bailing_prefill | c_ernie55_prefill |
-    c_qwen_dflash_qmm | c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
+    c_qwen_dflash_qmm | k_qwen27_rot4_kv |
+    c_verify_nax_qmv | c_verify_nax_sdpa | c_ds41_prefill |
     k_ds41_prefill_int8;
 
 inline constexpr bool valid(Plan plan) {
@@ -73,6 +77,8 @@ static_assert(for_phase(c_ds41_prefill, Phase::prefill) == c_ds41_prefill);
 static_assert(for_phase(c_ds41_prefill, Phase::decode) == exact);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::prefill) == k_ds41_prefill_int8);
 static_assert(for_phase(k_ds41_prefill_int8, Phase::decode) == exact);
+static_assert(for_phase(k_qwen27_rot4_kv, Phase::prefill) == k_qwen27_rot4_kv);
+static_assert(for_phase(k_qwen27_rot4_kv, Phase::decode) == k_qwen27_rot4_kv);
 
 enum class Override : uint8_t { automatic = 0, disabled = 1, enabled = 2 };
 
