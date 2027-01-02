@@ -2609,6 +2609,15 @@ static_assert(offsetof(dsv41::CopyBatchStep, emitted) == 0 && offsetof(dsv41::Co
               offsetof(dsv41::CopyBatchStep, drafted) == 68 && offsetof(dsv41::CopyBatchStep, accepted) == 72 &&
               offsetof(dsv41::CopyBatchStep, nonfinite) == 76);
 
+inline constexpr size_t MAX_WIDE_DECODE_LANES = 8;
+
+size_t model_decode_width(const Model* model) {
+    if (!model) return 0;
+    if (model->deepseek) return dsv41::MAX_DECODE_LANES;
+    if (model->bailing || model->inkling2 || model->ernie55) return 4;
+    return MAX_WIDE_DECODE_LANES;
+}
+
 struct BatchCounts {
     std::array<uint64_t, 5> ticks_by_width{};
     std::array<uint64_t, 5> shared_layers_by_width{};
@@ -3611,12 +3620,12 @@ void decode_nemochonk_lanes(std::span<const DecodeLane> lanes, std::span<uint32_
                             std::span<float> margins, const Model& model,
                             const BatchSampling* sample = nullptr) {
     const auto plan = precision::current().effective();
-    if (plan != precision::exact || lanes.empty() || lanes.size() > 4 || !next.data()) {
+    if (plan != precision::exact || lanes.empty() || lanes.size() > MAX_WIDE_DECODE_LANES || !next.data()) {
         throw std::invalid_argument("invalid NemoChonk decode plan or width");
     }
     std::vector<nemochonk::NemoChonkSession*> sessions;
     sessions.reserve(lanes.size());
-    std::array<uint32_t, 4> tokens{};
+    std::array<uint32_t, MAX_WIDE_DECODE_LANES> tokens{};
     for (size_t i = 0; i < lanes.size(); ++i) {
         const auto& lane = lanes[i];
         auto* state = lane.session;
@@ -3748,7 +3757,7 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
     const auto width = lanes.size();
     if (width < 2 || width > glm53::max_batch_lanes || !lanes.front().session ||
         async_interval == 0) {
-        throw std::invalid_argument("GLM batch decode needs 2 to 4 ready sessions");
+        throw std::invalid_argument("GLM batch decode needs 2 to 8 ready sessions");
     }
     const auto& model = lanes.front().session->model;
     if (!model.glm) {
@@ -3861,10 +3870,10 @@ void decode_glm_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> nex
 
 void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                   std::span<float> margins, const BatchSampling* sample = nullptr) {
-    constexpr size_t max_lanes = 4;
+    constexpr size_t max_lanes = MAX_WIDE_DECODE_LANES;
     const auto width = lanes.size();
     if (width < 2 || width > max_lanes || !lanes.front().session) {
-        throw std::invalid_argument("batch decode needs 2 to 4 ready sessions");
+        throw std::invalid_argument("batch decode needs 2 to 8 ready sessions");
     }
     const auto& model = lanes.front().session->model;
     if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
@@ -3954,7 +3963,9 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
             pending.keep(lane.session->layers[i].dense);
         }
         pending.submit(i + 1, x);
-        ++flash_batch_counts.shared_layers_by_width[width];
+        if (width < flash_batch_counts.shared_layers_by_width.size()) {
+            ++flash_batch_counts.shared_layers_by_width[width];
+        }
     }
     auto normed = qwen35::norm(w, x, qwen35::norm_name);
     auto scores = w.linear(normed, head_name, true);
@@ -3994,7 +4005,9 @@ void decode_qwen27_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> 
         session.mtp->shortlist.commit({&tokens[lane], 1}, pos);
     }
     mtp_guard.armed = false;
-    ++flash_batch_counts.ticks_by_width[width];
+    if (width < flash_batch_counts.ticks_by_width.size()) {
+        ++flash_batch_counts.ticks_by_width[width];
+    }
 }
 
 // One MTP verification step of a Dense Qwen session.
@@ -7645,10 +7658,10 @@ void verify_flash_mtp_lanes(std::span<const MtpLane> lanes, std::span<MtpStep> r
 void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                   std::span<float> margins, bool allow_fast_weights = true,
                   const BatchSampling* sample = nullptr) {
-    constexpr size_t max_lanes = 4;
+    constexpr size_t max_lanes = MAX_WIDE_DECODE_LANES;
     const auto width = lanes.size();
     if (width < 2 || width > max_lanes || !lanes.front().session) {
-        throw std::invalid_argument("Flash batch needs 2 to 4 ready sessions");
+        throw std::invalid_argument("Flash batch needs 2 to 8 ready sessions");
     }
     const auto& model = lanes.front().session->model;
     if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
@@ -7757,7 +7770,9 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
                                                        model.eos, active,
                                                        model.ple_source(static_cast<size_t>(i)),
                                                        exact_attention);
-            ++flash_batch_counts.shared_ple_by_width[width];
+            if (width < flash_batch_counts.shared_ple_by_width.size()) {
+                ++flash_batch_counts.shared_ple_by_width[width];
+            }
         } else if (layer.has_ple) {
             const auto& ple_src = model.ple_source(static_cast<size_t>(i));
             x = x + map_lanes(x, [&](size_t lane, const Array& row) {
@@ -7768,8 +7783,10 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         const auto attn = [&](const Array& mixed) {
             if (share_attention) {
                 auto& counts = flash_batch_counts;
-                ++(layer.linear ? counts.shared_gdn_by_width : counts.shared_full_by_width)[width];
-                counts.wide_attention_layers_by_width[width] += !exact_attention;
+                if (width < counts.shared_gdn_by_width.size()) {
+                    ++(layer.linear ? counts.shared_gdn_by_width : counts.shared_full_by_width)[width];
+                    counts.wide_attention_layers_by_width[width] += !exact_attention;
+                }
                 return flash_batch_attention::project(w, prefix, layer.linear, mixed, active,
                                                       model.rotary, exact_attention);
             }
@@ -7788,9 +7805,11 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         };
         x = hc_layer(w, prefix, x, attn, mlp, hc_v2, true, exact_lanes,
                      hc_cross ? &hc_residual : nullptr);
-        ++flash_batch_counts.shared_layers_by_width[width];
-        flash_batch_counts.fused_moe_layers_by_width[width] +=
-            flash_decode_moe::counts.layers - fused_before;
+        if (width < flash_batch_counts.shared_layers_by_width.size()) {
+            ++flash_batch_counts.shared_layers_by_width[width];
+            flash_batch_counts.fused_moe_layers_by_width[width] +=
+                flash_decode_moe::counts.layers - fused_before;
+        }
 
         for (const auto& lane : lanes) {
             keep_cache_roots(pending, lane.session->layers[i]);
@@ -7864,7 +7883,9 @@ void decode_lanes(std::span<const DecodeLane> lanes, std::span<uint32_t> next,
         }
     }
     mtp_guard.armed = false;
-    ++flash_batch_counts.ticks_by_width[width];
+    if (width < flash_batch_counts.ticks_by_width.size()) {
+        ++flash_batch_counts.ticks_by_width[width];
+    }
 }
 
 void check_projection(const Weights& weights, const std::string& name, int input, int output,
@@ -11167,7 +11188,7 @@ extern "C" int vf_text_decode_sampled_batch(const vf::DecodeLane* lanes, size_t 
                                            char* error, size_t capacity) noexcept {
     return vf::call(error, capacity, [&] {
         const auto* model = vf::lane_model(lanes, count);
-        if (!model || count < 2 || count > (model->deepseek ? vf::dsv41::MAX_DECODE_LANES : 4) ||
+        if (!model || count < 2 || count > vf::model_decode_width(model) ||
             !params || !masks || !mask_words || !seen || !seen_words || !next || !ok) {
             throw std::invalid_argument("invalid batch sampling lane buffers");
         }

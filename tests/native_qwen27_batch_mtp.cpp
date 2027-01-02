@@ -2891,6 +2891,74 @@ void check_batch_decode_resumes_mtp(vf::Model& model) {
     std::puts("PASS: batch decode preserves MTP and resumes W=1 at 0 ULP");
 }
 
+void check_wide_decode_parity(vf::Model& model) {
+    for (const size_t width : {size_t{5}, size_t{8}}) {
+        Run batch(model, width, false, 12, false, 64, false);
+        Run ref(model, width, false, 12, false, 64, false);
+        std::vector<float> logits(vocab);
+        for (int step = 0; step < 2; ++step) {
+            std::vector<vf::DecodeLane> lanes;
+            lanes.reserve(width);
+            for (size_t n = 0; n < width; ++n) {
+                lanes.push_back({batch.lanes[n].session, batch.lanes[n].tok0, batch.lanes[n].position});
+            }
+            std::vector<uint32_t> next_batch(width, 0);
+            std::vector<float> margins_batch(width, 0.0f);
+            check(vf_text_decode_batch_p(lanes.data(), width, next_batch.data(), margins_batch.data(),
+                                         vf::precision::exact, nullptr, error, sizeof error));
+            for (size_t n = 0; n < width; ++n) {
+                uint32_t next_ref = 0;
+                const auto pos = positions(ref.lanes[n].position, 1);
+                check(vf_text_forward_p(ref.lanes[n].session, &ref.lanes[n].tok0, pos.data(), 1,
+                                        nullptr, 0, logits.data(), vocab, &next_ref, vf::precision::exact,
+                                        0, nullptr, error, sizeof error));
+                const float margin_ref = vf::top_two_margin(logits);
+                require(next_batch[n] == next_ref, "Qwen27 wide plain decode token mismatch");
+                require(std::memcmp(&margins_batch[n], &margin_ref, sizeof(float)) == 0,
+                        "Qwen27 wide plain decode margin mismatch");
+                batch.lanes[n].tok0 = next_batch[n];
+                batch.lanes[n].position += 1;
+                ref.lanes[n].tok0 = next_ref;
+                ref.lanes[n].position += 1;
+            }
+        }
+        std::vector<vf::DecodeLane> lanes;
+        std::vector<vf::sampling::Params> params(width);
+        std::vector<const uint32_t*> masks(width, nullptr);
+        std::vector<size_t> mask_words(width, 0);
+        std::vector<const uint32_t*> seen(width, nullptr);
+        std::vector<size_t> seen_words(width, 0);
+        std::vector<uint32_t> next_sampled(width, 0);
+        std::vector<uint8_t> ok_flags(width, 0);
+        lanes.reserve(width);
+        for (size_t n = 0; n < width; ++n) {
+            lanes.push_back({batch.lanes[n].session, batch.lanes[n].tok0, batch.lanes[n].position});
+            params[n].seed = 100u + n;
+            params[n].abs_pos = static_cast<uint64_t>(batch.lanes[n].position);
+            params[n].temperature = (n % 2 == 0) ? 0.0f : 0.8f;
+            params[n].top_p_q20 = (n % 2 == 0) ? vf::sampling::top_p_one : 943718u;
+            params[n].top_k = (n % 2 == 0) ? 0u : 16u;
+        }
+        check(vf_text_decode_sampled_batch(
+            lanes.data(), width, params.data(), masks.data(), mask_words.data(),
+            seen.data(), seen_words.data(), next_sampled.data(), ok_flags.data(),
+            0, 1, vf::precision::exact, error, sizeof error));
+        for (size_t n = 0; n < width; ++n) {
+            require(ok_flags[n] != 0, "Qwen27 wide sampled decode failed lane");
+            uint32_t greedy_ref = 0;
+            const auto pos = positions(ref.lanes[n].position, 1);
+            check(vf_text_forward_p(ref.lanes[n].session, &ref.lanes[n].tok0, pos.data(), 1,
+                                    nullptr, 0, logits.data(), vocab, &greedy_ref, vf::precision::exact,
+                                    0, nullptr, error, sizeof error));
+            uint32_t sampled_ref = 0;
+            check(vf_sample_scores_f32(logits.data(), vocab, &params[n], nullptr, 0, nullptr, 0,
+                                       &sampled_ref, error, sizeof error));
+            require(next_sampled[n] == sampled_ref, "Qwen27 wide sampled decode token mismatch");
+        }
+    }
+    std::puts("PASS: Qwen27 wide plain and sampled decode W=5 and W=8 match W=1 at 0 ULP");
+}
+
 int main(int argc, char** argv) {
     try {
         mx::set_default_device(mx::Device::gpu);
@@ -2905,6 +2973,7 @@ int main(int argc, char** argv) {
             check_prefill_sampled_cohort_parity(fixture.model);
             check_constrained_mtp_parity_and_lossy_rollback(fixture.model);
             check_batch_decode_resumes_mtp(fixture.model);
+            check_wide_decode_parity(fixture.model);
         } else if (argc == 2 && std::string_view(argv[1]) == "mtp-nax") {
             if (vf::nax_verify_qmv::available()) {
                 Fixture fixture(4);
@@ -2949,6 +3018,7 @@ int main(int argc, char** argv) {
             check_prefill_sampled_cohort_parity(fixture.model);
             check_constrained_mtp_parity_and_lossy_rollback(fixture.model);
             check_batch_decode_resumes_mtp(fixture.model);
+            check_wide_decode_parity(fixture.model);
             for (int bits : {4, 8}) {
                 for (bool dense_fusion : {true, false}) {
                     Fixture fixture(bits, false, dense_fusion);

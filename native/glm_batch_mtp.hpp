@@ -230,9 +230,9 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
     }
 
     Array attended_all = [&] {
-        if (sparse_count == width && width >= 2 && width <= static_cast<int>(max_batch_lanes)) {
-            std::array<const Array*, max_batch_lanes> latents{};
-            std::array<Rows*, max_batch_lanes> pool_caches{};
+        if (sparse_count == width && width >= 2 && width <= static_cast<int>(sparse_batch_max_lanes)) {
+            std::array<const Array*, sparse_batch_max_lanes> latents{};
+            std::array<Rows*, sparse_batch_max_lanes> pool_caches{};
             for (int n = 0; n < width; ++n) {
                 latents[n] = &latents_storage[n];
                 pool_caches[n] = &lanes[n].cache[layer].pools;
@@ -248,11 +248,11 @@ inline Array batch_mla_pairs(Weights& w, glm53::Parameters& params, int layer,
         std::optional<Array> sparse_out;
         std::vector<int> sparse_slot(width, -1);
         if (sparse_subset_batch_enabled() && sparse_count >= 2 &&
-            sparse_count <= static_cast<int>(max_batch_lanes)) {
+            sparse_count <= static_cast<int>(sparse_batch_max_lanes)) {
             const bool contiguous = sparse_lanes.back() - sparse_lanes.front() + 1 == sparse_count;
-            std::array<const Array*, max_batch_lanes> s_latents{};
-            std::array<Rows*, max_batch_lanes> s_pools{};
-            std::array<int, max_batch_lanes> s_pasts{};
+            std::array<const Array*, sparse_batch_max_lanes> s_latents{};
+            std::array<Rows*, sparse_batch_max_lanes> s_pools{};
+            std::array<int, sparse_batch_max_lanes> s_pasts{};
             for (int si = 0; si < sparse_count; ++si) {
                 const int n = sparse_lanes[si];
                 sparse_slot[n] = si;
@@ -678,9 +678,9 @@ inline void draft_batch(const Weights& w, Parameters& params,
 
     const Array q_all = mx::reshape(embedded_all, {d_rows, heads, rank});
     Array attended_all = [&] {
-        if (sparse_count == d_rows && count >= 2 && count <= max_batch_lanes) {
-            std::array<const Array*, max_batch_lanes> latents{};
-            std::array<Rows*, max_batch_lanes> pool_caches{};
+        if (sparse_count == d_rows && count >= 2 && count <= sparse_batch_max_lanes) {
+            std::array<const Array*, sparse_batch_max_lanes> latents{};
+            std::array<Rows*, sparse_batch_max_lanes> pool_caches{};
             for (size_t d = 0; d < count; ++d) {
                 latents[d] = &latents_storage[d];
                 pool_caches[d] = &lanes[draft_indices[d]].state->cache.pools;
@@ -696,11 +696,11 @@ inline void draft_batch(const Weights& w, Parameters& params,
         std::optional<Array> sparse_out;
         std::vector<int> sparse_slot(count, -1);
         if (sparse_subset_batch_enabled() && sparse_count >= 2 &&
-            sparse_count <= static_cast<int>(max_batch_lanes)) {
+            sparse_count <= static_cast<int>(sparse_batch_max_lanes)) {
             const bool contiguous = sparse_lanes.back() - sparse_lanes.front() + 1 == sparse_count;
-            std::array<const Array*, max_batch_lanes> s_latents{};
-            std::array<Rows*, max_batch_lanes> s_pools{};
-            std::array<int, max_batch_lanes> s_pasts{};
+            std::array<const Array*, sparse_batch_max_lanes> s_latents{};
+            std::array<Rows*, sparse_batch_max_lanes> s_pools{};
+            std::array<int, sparse_batch_max_lanes> s_pasts{};
             for (int si = 0; si < sparse_count; ++si) {
                 const int d = sparse_lanes[si];
                 sparse_slot[d] = si;

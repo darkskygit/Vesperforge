@@ -2081,16 +2081,18 @@ impl TextEngine {
             }
             return;
         }
-        let outcomes = self.device.mtp_verify(&pairs);
-        let slots: Vec<usize> = pairs.iter().map(|&(slot, _, _, _)| slot).collect();
-        for (slot, outcome) in lanes_with(&slots, outcomes) {
-            match outcome {
-                Ok(step) if step.count > 0 => {
-                    self.slot(slot).draft = step.proposal();
-                    self.commit(slot, step.committed(), events);
+        for chunk in pairs.chunks(MAX_BATCH) {
+            let outcomes = self.device.mtp_verify(chunk);
+            let slots: Vec<usize> = chunk.iter().map(|&(slot, _, _, _)| slot).collect();
+            for (slot, outcome) in lanes_with(&slots, outcomes) {
+                match outcome {
+                    Ok(step) if step.count > 0 => {
+                        self.slot(slot).draft = step.proposal();
+                        self.commit(slot, step.committed(), events);
+                    }
+                    Ok(_) => self.fail(slot, TextError::other("the lane produced non-finite MTP verification logits".into()), events),
+                    Err(error) => self.fail(slot, error, events),
                 }
-                Ok(_) => self.fail(slot, TextError::other("the lane produced non-finite MTP verification logits".into()), events),
-                Err(error) => self.fail(slot, error, events),
             }
         }
     }
@@ -3653,6 +3655,7 @@ mod tests {
         dflash2_deactivate_on_propose: bool,
         fail_dflash2_propose: Option<usize>,
         wide_decode: bool,
+        decode_kind: Option<ModelKind>,
         /// Whether `copy_batch` returns zero-count steps.
         zero_copy_batch: bool,
         /// Keep the state of lanes that ended, and record opens and evictions (off when unset).
@@ -3838,7 +3841,11 @@ mod tests {
 
     impl Device for Fake {
         fn decode_width(&self) -> usize {
-            decode_width(if self.wide_decode { ModelKind::DeepSeek41 } else { ModelKind::Qwen27 })
+            decode_width(self.decode_kind.unwrap_or(if self.wide_decode {
+                ModelKind::DeepSeek41
+            } else {
+                ModelKind::Inkling2
+            }))
         }
 
         fn defers_prefill(&self) -> bool {
@@ -5423,7 +5430,96 @@ mod tests {
     #[test]
     fn decode_width_is_model_specific() {
         assert_eq!(decode_width(ModelKind::DeepSeek41), 32);
-        assert_eq!(decode_width(ModelKind::Inkling2), 4);
+        for kind in [
+            ModelKind::Qwen4Moe35B,
+            ModelKind::FlashNext,
+            ModelKind::Qwen27,
+            ModelKind::Glm53,
+            ModelKind::NemoChonk,
+        ] {
+            assert_eq!(decode_width(kind), 8, "{kind:?} should decode up to 8 lanes");
+        }
+        for kind in [ModelKind::Bailing, ModelKind::Inkling2, ModelKind::Ernie55, ModelKind::Moss] {
+            assert_eq!(decode_width(kind), 4, "{kind:?} should stay capped at 4 lanes");
+        }
+    }
+
+    #[test]
+    fn five_concurrent_lanes_batch_plain_and_sampled_decode_in_one_tick_for_eight_lane_models() {
+        for kind in [
+            ModelKind::Qwen4Moe35B,
+            ModelKind::FlashNext,
+            ModelKind::Qwen27,
+            ModelKind::Glm53,
+            ModelKind::NemoChonk,
+        ] {
+            let device = Fake { decode_kind: Some(kind), ..Fake::default() };
+            let (mut engine, calls) = engine_with(device);
+            let mut events = Vec::new();
+            for slot in 0..5 {
+                engine.admit(spec(100, 4, PrecisionMode::Exact, true, false)).unwrap();
+                engine.start(slot, 1, &mut events);
+            }
+            calls.borrow_mut().clear();
+            engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+            assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2, 3, 4])], "{kind:?} plain");
+
+            let device = Fake { decode_kind: Some(kind), ..Fake::default() };
+            let (mut engine, calls) = engine_with(device);
+            let mut events = Vec::new();
+            for slot in 0..5 {
+                let mut lane = spec(100, 4, PrecisionMode::Exact, false, false);
+                lane.readout.spec.temperature = 0.7;
+                lane.readout.spec.seed = slot as u64 + 1;
+                engine.admit(lane).unwrap();
+                engine.start(slot, 1, &mut events);
+            }
+            calls.borrow_mut().clear();
+            engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+            let sampled_batches: Vec<Vec<usize>> = calls
+                .borrow()
+                .iter()
+                .filter_map(|call| match call {
+                    Call::SampledBatch(slots) => Some(slots.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(sampled_batches, vec![vec![0, 1, 2, 3, 4]], "{kind:?} sampled");
+        }
+    }
+
+    #[test]
+    fn mtp_verify_and_four_lane_models_keep_four_lane_cap() {
+        let device = Fake { decode_kind: Some(ModelKind::Qwen27), ..Fake::default() };
+        let (mut engine, calls) = engine_with(device);
+        let mut events = Vec::new();
+        for _ in 0..5 {
+            start_mtp_lane(&mut engine, PrecisionMode::Exact, Plan::EXACT);
+        }
+        calls.borrow_mut().clear();
+        engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+        let verify_widths: Vec<usize> = calls
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                Call::Verify(slots) => Some(slots.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(verify_widths, [4, 1], "MTP verification must stay capped at 4 lanes per call");
+
+        for kind in [ModelKind::Bailing, ModelKind::Inkling2, ModelKind::Ernie55] {
+            let device = Fake { decode_kind: Some(kind), ..Fake::default() };
+            let (mut engine, calls) = engine_with(device);
+            let mut events = Vec::new();
+            for slot in 0..5 {
+                engine.admit(spec(100, 4, PrecisionMode::Exact, true, false)).unwrap();
+                engine.start(slot, 1, &mut events);
+            }
+            calls.borrow_mut().clear();
+            engine.decode_step(&[0, 1, 2, 3, 4], &mut events);
+            assert_eq!(*calls.borrow(), [Call::Decode(vec![0, 1, 2, 3])], "{kind:?} must stay at 4");
+        }
     }
 
     #[test]

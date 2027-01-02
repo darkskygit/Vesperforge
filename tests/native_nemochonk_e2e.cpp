@@ -669,6 +669,8 @@ void test_batch_decode_w1_to_w4_zero_ulp() {
         check_group({2, 3}, "W2b");
         check_group({0, 2, 3}, "W3");
         check_group({0, 1, 2, 3}, "W4");
+        check_group({0, 1, 2, 3, 1}, "W5");
+        check_group({0, 1, 2, 3, 0, 1, 2, 3}, "W8");
 
         // Expert-collision check: lanes 0 and 3 share identical state and token.
         std::vector<NemoChonkSession> col_sess;

@@ -3275,6 +3275,93 @@ int run_batch_decode_resumes_mtp(const Geo& g) {
     return 0;
 }
 
+int run_wide_decode_parity(const Geo& g) {
+    mx::set_cache_limit(size_t{512} << 20);
+    auto* handle = make_model(g, false);
+    std::vector<float> logits(vf::vocabulary);
+    for (const size_t width : {size_t{5}, size_t{8}}) {
+        std::vector<vf::Session*> batch_sessions(width, nullptr);
+        std::vector<vf::Session*> ref_sessions(width, nullptr);
+        std::vector<uint32_t> batch_tok(width, 0), ref_tok(width, 0);
+        std::vector<int32_t> batch_pos(width, 0), ref_pos(width, 0);
+        for (size_t n = 0; n < width; ++n) {
+            const auto ids = prompt(10 + static_cast<int>(n), 140 + static_cast<int>(n));
+            auto seed = [&](vf::Session*& out) {
+                void* raw = nullptr;
+                ok(vf_text_session_new_bounded(handle, 64, &raw, error_buffer, sizeof(error_buffer)), "session");
+                out = static_cast<vf::Session*>(raw);
+                return prefill(raw, ids, logits);
+            };
+            batch_tok[n] = seed(batch_sessions[n]);
+            ref_tok[n] = seed(ref_sessions[n]);
+            CHECK(batch_tok[n] == ref_tok[n], "wide decode prefill seed mismatch");
+            batch_pos[n] = static_cast<int32_t>(ids.size());
+            ref_pos[n] = static_cast<int32_t>(ids.size());
+        }
+        for (int step = 0; step < 2; ++step) {
+            std::vector<vf::DecodeLane> lanes;
+            lanes.reserve(width);
+            for (size_t n = 0; n < width; ++n) {
+                lanes.push_back({batch_sessions[n], batch_tok[n], batch_pos[n]});
+            }
+            std::vector<uint32_t> next_batch(width, 0);
+            std::vector<float> margins_batch(width, 0.0f);
+            ok(vf_flash_decode_batch_p(lanes.data(), width, next_batch.data(), margins_batch.data(),
+                                       vf::precision::exact, nullptr, error_buffer, sizeof(error_buffer)),
+               "wide plain batch decode");
+            for (size_t n = 0; n < width; ++n) {
+                const uint32_t next_ref = decode(ref_sessions[n], ref_tok[n], ref_pos[n], logits);
+                const float margin_ref = vf::top_two_margin(logits);
+                CHECK(next_batch[n] == next_ref, "Flash wide plain decode token mismatch");
+                CHECK(std::memcmp(&margins_batch[n], &margin_ref, sizeof(float)) == 0,
+                      "Flash wide plain decode margin mismatch");
+                batch_tok[n] = next_batch[n];
+                batch_pos[n] += 1;
+                ref_tok[n] = next_ref;
+                ref_pos[n] += 1;
+            }
+        }
+        std::vector<vf::DecodeLane> lanes;
+        std::vector<vf::sampling::Params> params(width);
+        std::vector<const uint32_t*> masks(width, nullptr);
+        std::vector<size_t> mask_words(width, 0);
+        std::vector<const uint32_t*> seen(width, nullptr);
+        std::vector<size_t> seen_words(width, 0);
+        std::vector<uint32_t> next_sampled(width, 0);
+        std::vector<uint8_t> ok_flags(width, 0);
+        lanes.reserve(width);
+        for (size_t n = 0; n < width; ++n) {
+            lanes.push_back({batch_sessions[n], batch_tok[n], batch_pos[n]});
+            params[n].seed = 200u + n;
+            params[n].abs_pos = static_cast<uint64_t>(batch_pos[n]);
+            params[n].temperature = (n % 2 == 0) ? 0.0f : 0.75f;
+            params[n].top_p_q20 = (n % 2 == 0) ? vf::sampling::top_p_one : 943718u;
+            params[n].top_k = (n % 2 == 0) ? 0u : 16u;
+        }
+        ok(vf_text_decode_sampled_batch(
+               lanes.data(), width, params.data(), masks.data(), mask_words.data(),
+               seen.data(), seen_words.data(), next_sampled.data(), ok_flags.data(),
+               0, 1, vf::precision::exact, error_buffer, sizeof(error_buffer)),
+           "wide sampled batch decode");
+        for (size_t n = 0; n < width; ++n) {
+            CHECK(ok_flags[n] != 0, "Flash wide sampled decode failed lane");
+            (void)decode(ref_sessions[n], ref_tok[n], ref_pos[n], logits);
+            uint32_t sampled_ref = 0;
+            ok(vf_sample_scores_f32(logits.data(), vf::vocabulary, &params[n], nullptr, 0, nullptr, 0,
+                                    &sampled_ref, error_buffer, sizeof(error_buffer)),
+               "reference sample");
+            CHECK(next_sampled[n] == sampled_ref, "Flash wide sampled decode token mismatch");
+        }
+        for (size_t n = 0; n < width; ++n) {
+            vf_text_session_free(batch_sessions[n]);
+            vf_text_session_free(ref_sessions[n]);
+        }
+    }
+    vf_text_model_free(handle);
+    std::puts("PASS: Flash wide plain and sampled decode W=5 and W=8 match W=1 at 0 ULP");
+    return 0;
+}
+
 void check_no_pipeline(const std::string& description) {
     for (const auto& name : pipeline_counter::take()) {
         CHECK(false, "%s built %s", description.c_str(), name.c_str());
@@ -3802,6 +3889,7 @@ int main(int argc, char** argv) {
             run_mtp_nonfinite(g, ctx);
             run_mtp_nonfinite(g, std::min(ctx, 15), true);
             run_batch_decode_resumes_mtp(g);
+            run_wide_decode_parity(g);
             run_mtp(g, ctx);
             run_qsa(g, ctx);
             run_seg(g);
@@ -3835,6 +3923,7 @@ int main(int argc, char** argv) {
             run_mtp_nonfinite(g, std::min(ctx, 15), true);
         } else if (command == "mtp" || command == "mtp-mxfp4") {
             run_batch_decode_resumes_mtp(g);
+            run_wide_decode_parity(g);
             run_mtp(g, ctx, command == "mtp-mxfp4");
         } else if (command == "narrow-tail") {
             run_narrow_tail(g);

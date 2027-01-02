@@ -2589,6 +2589,51 @@ void w3_batch_routed_and_hc_mix() {
         check(memcmp_equal(hc_got, hc_ref), "W3 batch_hyper default vs per-lane strict 0-ULP");
     }
 
+    // 2b. Wide batch decode (W=5 and W=8) routed MoE and hyper connection 0-ULP parity.
+    for (const int wide : {5, 8}) {
+        const auto xw = normal({wide, moe::width}, 9140u + static_cast<uint64_t>(wide), 0.5f);
+        const auto resw = normal({wide, 4, 4096}, 9150u + static_cast<uint64_t>(wide), 0.5f);
+        mx::eval(xw, resw);
+        auto run_wide_moe = [&](bool enable_batched) {
+            precision::Context ctx;
+            ctx.routing.glm_batch_routed_moe =
+                enable_batched ? precision::Override::automatic : precision::Override::disabled;
+            const precision::Scope scope(ctx);
+            std::vector<std::vector<glm::Cache>> lane_caches(
+                static_cast<size_t>(wide), std::vector<glm::Cache>(4));
+            std::vector<std::span<glm::Cache>> spans;
+            spans.reserve(static_cast<size_t>(wide));
+            for (int r = 0; r < wide; ++r) {
+                (void)lane_caches[static_cast<size_t>(r)][3].decode_moe.plans.get(
+                    precision::current().effective(),
+                    [&] { return std::optional<moe::Plan>{plan}; });
+                spans.emplace_back(lane_caches[static_cast<size_t>(r)]);
+            }
+            vf::glm_schedule::Decode decode(8 | 32, 8);
+            return glm::batch_moe(w, moe_name, xw, spans, 3, decode);
+        };
+        const auto moe_got = run_wide_moe(true);
+        const auto moe_ref = run_wide_moe(false);
+        mx::eval(moe_got, moe_ref);
+        check(memcmp_equal(moe_got, moe_ref),
+              "W" + std::to_string(wide) + " batch_moe default vs singleton strict 0-ULP");
+
+        auto run_wide_hc = [&](bool enable_batch_mix) {
+            precision::Context ctx;
+            ctx.routing.glm_decode_hc_v2 = precision::Override::disabled;
+            ctx.routing.glm_hc_mix_batch =
+                enable_batch_mix ? precision::Override::automatic : precision::Override::disabled;
+            const precision::Scope scope(ctx);
+            vf::glm_schedule::Decode decode(8 | 32, 8);
+            return glm::batch_hyper(w, hc_prefix, resw, hc_norm, decode, hc_branch);
+        };
+        const auto hc_got = run_wide_hc(true);
+        const auto hc_ref = run_wide_hc(false);
+        mx::eval(hc_got, hc_ref);
+        check(memcmp_equal(hc_got, hc_ref),
+              "W" + std::to_string(wide) + " batch_hyper default vs per-lane strict 0-ULP");
+    }
+
     // 3. True 4B 1D slice (offset == 4u && uintptr_t % 16u == 4u) for both W=3 paths.
     {
         auto flat_moe = normal({2 + 3 * moe::width}, 9140, 0.5f);

@@ -11,12 +11,14 @@
 
 namespace vf::glm53 {
 
-inline constexpr std::size_t max_batch_lanes = 4;
+inline constexpr std::size_t max_batch_lanes = 8;
+inline constexpr std::size_t sparse_batch_max_lanes = 4;
+inline constexpr std::size_t count_widths = 5;
 
 enum class ProjectionFamily : std::size_t { kda, mla, dense, head, shared_expert, count };
 
 struct BatchCounts {
-    using ByWidth = std::array<uint64_t, max_batch_lanes + 1>;
+    using ByWidth = std::array<uint64_t, count_widths>;
     std::array<ByWidth, static_cast<std::size_t>(ProjectionFamily::count)> shared{};
     std::array<ByWidth, static_cast<std::size_t>(ProjectionFamily::count)> fallback{};
     ByWidth kda_lanes{};
@@ -57,7 +59,7 @@ inline Array batch_linear(const Weights& w, const std::string& name, const Array
                           ProjectionFamily family) {
     const int width = x.shape(0);
     const auto index = static_cast<std::size_t>(family);
-    const bool track_width = width >= 0 && width <= static_cast<int>(max_batch_lanes);
+    const bool track_width = width >= 0 && width < static_cast<int>(count_widths);
     if (w.packed_projection(name) || (track_width && w.has_fast(name))) {
         return w.linear(x, name, true);
     }
@@ -118,7 +120,9 @@ inline Array batch_kda(const Weights& w, Parameters& params, int layer, const Ar
         lanes.push_back(&cache[layer]);
     }
     if (auto mixed = kda_decode_v2(w, params, layer, prefix, x, lanes, &decode)) {
-        batch_counts.kda_lanes[caches.size()] += caches.size();
+        if (caches.size() < count_widths) {
+            batch_counts.kda_lanes[caches.size()] += caches.size();
+        }
         return linear(*mixed, prefix + "o_proj");
     }
     const auto input = project_kda(prefix, x, linear);
@@ -129,7 +133,9 @@ inline Array batch_kda(const Weights& w, Parameters& params, int layer, const Ar
         };
         return advance_kda(w, params, layer, prefix, row, x.dtype(), caches[lane][layer], &decode);
     });
-    batch_counts.kda_lanes[caches.size()] += caches.size();
+    if (caches.size() < count_widths) {
+        batch_counts.kda_lanes[caches.size()] += caches.size();
+    }
     return linear(out, prefix + "o_proj");
 }
 
@@ -144,7 +150,7 @@ struct MlaHoistStatus {
     bool absorb_bf16_rows = false;
 };
 
-inline thread_local std::array<uint64_t, max_batch_lanes + 1> mla_hoisted_layers{};
+inline thread_local std::array<uint64_t, count_widths> mla_hoisted_layers{};
 inline thread_local uint64_t mla_mixed_sparse_batch_calls = 0;
 
 struct MlaHoistKey {
@@ -369,7 +375,9 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
             };
         };
     };
-    batch_counts.mla_lanes[caches.size()] += caches.size();
+    if (caches.size() < count_widths) {
+        batch_counts.mla_lanes[caches.size()] += caches.size();
+    }
     if (!hoist) {
         auto out = map_rows(q, [&](int r, const Array& query) {
             auto kv = mx::fast::rms_norm(lane(kv_a, r), kv_norm, eps);
@@ -400,9 +408,9 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
     append_pools_lanes(w, indexer, pool_keys, *gate_all, pool_targets, 1);
 
     Array attended_all = [&] {
-        if (sparse_count == width && width >= 2 && width <= static_cast<int>(max_batch_lanes)) {
-            std::array<const Array*, max_batch_lanes> latents{};
-            std::array<Rows*, max_batch_lanes> pool_caches{};
+        if (sparse_count == width && width >= 2 && width <= static_cast<int>(sparse_batch_max_lanes)) {
+            std::array<const Array*, sparse_batch_max_lanes> latents{};
+            std::array<Rows*, sparse_batch_max_lanes> pool_caches{};
             for (int r = 0; r < width; ++r) {
                 latents[r] = &latents_storage[r];
                 pool_caches[r] = &caches[r][layer].pools;
@@ -421,7 +429,7 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
         std::optional<Array> sparse_out;
         std::vector<int> sparse_slot(width, -1);
         if (sparse_subset_batch_enabled() && sparse_count >= 2 &&
-            sparse_count <= static_cast<int>(max_batch_lanes)) {
+            sparse_count <= static_cast<int>(sparse_batch_max_lanes)) {
             if (!index_q) {
                 index_q = linear(q_resid, indexer + ".wq_b");
                 index_weights = linear(x, indexer + ".weights_proj");
@@ -430,9 +438,9 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
             auto iw_all = mla_index_weights(*index_weights);
             auto q_all = mx::reshape(*embedded_all, {width, heads, rank});
             const bool contiguous = sparse_lanes.back() - sparse_lanes.front() + 1 == sparse_count;
-            std::array<const Array*, max_batch_lanes> s_latents{};
-            std::array<Rows*, max_batch_lanes> s_pools{};
-            std::array<int, max_batch_lanes> s_pasts{};
+            std::array<const Array*, sparse_batch_max_lanes> s_latents{};
+            std::array<Rows*, sparse_batch_max_lanes> s_pools{};
+            std::array<int, sparse_batch_max_lanes> s_pasts{};
             for (int si = 0; si < sparse_count; ++si) {
                 const int r = sparse_lanes[si];
                 sparse_slot[r] = si;
@@ -511,7 +519,9 @@ inline Array batch_mla(const Weights& w, Parameters& params, int layer, const Ar
                        mx::swapaxes(*params.absorb_value[layer], -1, -2)),
             {width, heads * q_dim});
     }();
-    ++mla_hoisted_layers[width];
+    if (width >= 0 && width < static_cast<int>(count_widths)) {
+        ++mla_hoisted_layers[width];
+    }
     return linear(projected, prefix + "o_proj");
 }
 
@@ -553,17 +563,21 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
     };
     // The kernels select routes inside the gate/up grid when they can.
     const glm_decode_moe::V2Status* v2 = bound ? moe_decode_v2(w, name, *bound, width, decode) : nullptr;
+    const bool track_moe_width =
+        width >= 0 && width < static_cast<int>(glm_decode_moe::counts.batched_layers.size());
     if (v2) {
         auto result = moe_decode_v2_apply(w, name, x, layer, *bound, *v2, fuse_shared, std::nullopt);
-        ++glm_decode_moe::counts.batched_layers[width];
-        if (fuse_shared) {
-            ++glm_decode_moe::counts.shared_layers[width];
+        if (track_moe_width) {
+            ++glm_decode_moe::counts.batched_layers[width];
+            if (fuse_shared) {
+                ++glm_decode_moe::counts.shared_layers[width];
+            }
         }
         return fuse_shared ? result : separate(result);
     }
     auto selection = decode_router(w, name, x, layer);
     auto singleton = [&](bool count = true) {
-        if (count) {
+        if (count && width >= 0 && width < static_cast<int>(count_widths)) {
             batch_counts.routed_singleton_layers[width] += width;
         }
         return map_rows(x, [&](int lane, const Array& row) {
@@ -600,9 +614,11 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
     auto activated = glm_decode_moe::activate(*bound, x, selection->ids, fuse_shared);
     auto result = glm_decode_moe::combine(*bound, activated, selection->ids,
                                            selection->weights, fuse_shared);
-    ++glm_decode_moe::counts.batched_layers[width];
-    if (fuse_shared) {
-        ++glm_decode_moe::counts.shared_layers[width];
+    if (track_moe_width) {
+        ++glm_decode_moe::counts.batched_layers[width];
+        if (fuse_shared) {
+            ++glm_decode_moe::counts.shared_layers[width];
+        }
     }
     if (decode.verify_moe()) {
         const auto routed = singleton(false);
@@ -610,9 +626,11 @@ inline Array batch_moe(const Weights& w, const std::string& name, const Array& x
         if (!glm_g6::same_bits(result, reference)) {
             throw std::runtime_error("GLM batched experts differ from the separate expert path");
         }
-        ++glm_decode_moe::counts.batched_verified[width];
-        if (fuse_shared) {
-            ++glm_decode_moe::counts.shared_verified[width];
+        if (track_moe_width) {
+            ++glm_decode_moe::counts.batched_verified[width];
+            if (fuse_shared) {
+                ++glm_decode_moe::counts.shared_verified[width];
+            }
         }
     }
     return fuse_shared ? result : separate(result);
@@ -625,7 +643,7 @@ inline Array batch_decode(Weights& w, Parameters& params, BatchCaches caches,
     if (width < 2 || width > max_batch_lanes || embedded.ndim() != 2 ||
         embedded.shape(0) != static_cast<int>(width) || embedded.shape(1) != hidden ||
         embedded.dtype() != mx::bfloat16 || mx::default_device() != mx::Device::gpu) {
-        throw std::invalid_argument("GLM batch decode needs 2 to 4 BF16 lanes on GPU");
+        throw std::invalid_argument("GLM batch decode needs 2 to 8 BF16 lanes on GPU");
     }
     for (std::size_t lane = 0; lane < width; ++lane) {
         if (caches[lane].size() != layers ||

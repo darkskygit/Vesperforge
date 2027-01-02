@@ -2365,12 +2365,12 @@ fn decode_tick<'model>(
                 plain.push(slot);
             }
         }
-        if verify.len() >= 2 {
-            // Lanes verify their pairs together: 2W trunk rows in one pass.
-            decode_mtp_batch(model, slots, &verify, plan, run)?;
-        } else {
-            for slot in verify {
-                decode_mtp_greedy(slots, slot, run)?;
+        for chunk in verify.chunks(scheduler::MAX_PREFILL_LANES) {
+            if chunk.len() >= 2 {
+                // Lanes verify their pairs together: 2W trunk rows in one pass.
+                decode_mtp_batch(model, slots, chunk, plan, run)?;
+            } else {
+                decode_mtp_greedy(slots, chunk[0], run)?;
             }
         }
         for slot in verify_constrained {

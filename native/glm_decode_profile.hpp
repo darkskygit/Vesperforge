@@ -13,8 +13,13 @@ inline constexpr uint32_t width_one = 1u << 1;
 inline constexpr uint32_t width_two = 1u << 2;
 inline constexpr uint32_t width_three = 1u << 3;
 inline constexpr uint32_t width_four = 1u << 4;
-inline constexpr uint32_t router_supported = width_one | width_two | width_three | width_four;
-inline constexpr uint32_t routed_supported = width_two | width_three | width_four;
+inline constexpr uint32_t width_five = 1u << 5;
+inline constexpr uint32_t width_six = 1u << 6;
+inline constexpr uint32_t width_seven = 1u << 7;
+inline constexpr uint32_t width_eight = 1u << 8;
+inline constexpr uint32_t wide_batch = width_five | width_six | width_seven | width_eight;
+inline constexpr uint32_t router_supported = width_one | width_two | width_three | width_four | wide_batch;
+inline constexpr uint32_t routed_supported = width_two | width_three | width_four | wide_batch;
 inline constexpr uint32_t router_default = router_supported;
 inline constexpr uint32_t routed_default = routed_supported;
 inline constexpr uint32_t hc_mix_supported = width_one | width_two | width_three | width_four;
@@ -82,7 +87,7 @@ inline uint32_t moe_v2_widths() {
 }
 
 inline bool allows(uint32_t widths, int width) {
-    return width >= 1 && width <= 4 && (widths & (1u << width)) != 0;
+    return width >= 1 && width <= 8 && (widths & (1u << width)) != 0;
 }
 
 }  // namespace vf::glm_decode_profile

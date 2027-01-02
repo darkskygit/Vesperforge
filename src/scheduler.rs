@@ -11,12 +11,18 @@
 use crate::precision::{ModelKind, Plan, PrecisionMode};
 
 pub const MAX_PREFILL_LANES: usize = 4;
+pub const MAX_WIDE_DECODE_LANES: usize = 8;
 pub const MAX_DEEPSEEK_DECODE_LANES: usize = 32;
 
 /// The maximum width of a batched decode call for this model family.
 pub fn decode_width(kind: ModelKind) -> usize {
     match kind {
         ModelKind::DeepSeek41 => MAX_DEEPSEEK_DECODE_LANES,
+        ModelKind::Qwen4Moe35B
+        | ModelKind::FlashNext
+        | ModelKind::Qwen27
+        | ModelKind::Glm53
+        | ModelKind::NemoChonk => MAX_WIDE_DECODE_LANES,
         _ => MAX_PREFILL_LANES,
     }
 }
