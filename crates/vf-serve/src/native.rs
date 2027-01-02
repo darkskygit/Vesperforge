@@ -7652,6 +7652,7 @@ mod inkling2_fixture;
 #[cfg(test)]
 #[test]
 fn native_inkling2_preflight_resolves_window_vocabulary_and_memory() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     let fixture = inkling2_fixture::session_fixture();
     let config = || TextModelConfig {
         id: "inkling2-test".into(),
@@ -7898,6 +7899,7 @@ mod bailing_fixture;
 #[cfg(test)]
 #[test]
 fn ling_and_inkling_startup_reserve_fails_before_loading_weights() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     use crate::coordinator::{Coordinator, TextOptions};
     use vesperforge::governor::DualGateBudget;
 
@@ -8092,6 +8094,7 @@ mod gguf_tests {
 
     #[test]
     fn serve_initializes_gguf_metadata_and_embedded_transcript() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         fn string(bytes: &mut Vec<u8>, value: &str) {
             bytes.extend((value.len() as u64).to_le_bytes());
             bytes.extend(value.as_bytes());
@@ -8277,6 +8280,7 @@ mod gguf_tests {
 
     #[test]
     fn gguf_dual_table_admission_sums_ple_and_embedding_caches() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("dual.gguf");
         fn string(bytes: &mut Vec<u8>, value: &str) {
@@ -8526,6 +8530,7 @@ mod gguf_tests {
 
     #[test]
     fn prepared_budget_keys_the_lane_plan_across_the_32k_bucket_edge() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         if precision::candidate_plan_override() != Ok(None) {
             return;
         }
@@ -8612,6 +8617,7 @@ mod gguf_tests {
 
     #[test]
     fn native_qwen27_budget_does_not_charge_linear_layers_per_token() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let checkpoint = dir.path();
         let layer_types: Vec<_> = (1..=64).map(|layer| {
@@ -8711,6 +8717,7 @@ mod gguf_tests {
 
     #[test]
     fn native_qwen4_flash_next_and_glm53_use_geometry_lane_memory_and_ple_streaming() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let write_checkpoint = |dir: &Path, model_config: &serde_json::Value, tensor_name: &str| {
             std::fs::write(dir.join("config.json"), model_config.to_string()).unwrap();
             write_minimal_tokenizer(dir);
@@ -9123,6 +9130,7 @@ mod gguf_tests {
 
     #[test]
     fn native_text_preflight_counts_only_indexed_and_accepted_safetensors() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use crate::coordinator::{Coordinator, TextOptions};
         use crate::governor::DualGateBudget;
         use std::time::Duration;
@@ -9216,6 +9224,7 @@ mod gguf_tests {
 
     #[test]
     fn hf_fp8_bf16_resident_accounting_and_post_load_calibration_enforce_policy_cap() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use crate::coordinator::{Coordinator, TextOptions};
         use crate::governor::DualGateBudget;
         use std::time::Duration;
@@ -9361,6 +9370,7 @@ mod gguf_tests {
 
     #[test]
     fn gptq_and_gguf_startup_admission_matches_actual_adopted_weights() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use crate::coordinator::{Coordinator, TextOptions};
         use crate::governor::DualGateBudget;
 
@@ -9779,6 +9789,7 @@ mod ernie55_fixture;
 #[cfg(test)]
 #[test]
 fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     let directory = ernie55_fixture::Fixture::new();
     ernie55_fixture::write_chat(directory.path());
     ernie55_fixture::write_sparse_weights(directory.path());
@@ -9811,6 +9822,7 @@ fn native_ernie55_selects_checkpoint_budget_and_typed_chat() {
 #[cfg(test)]
 #[test]
 fn native_nemochonk_selects_checkpoint_budget_and_mistral5_chat() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     const GIB: u64 = 1 << 30;
     const PATTERN: &str = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-";
     let dir = std::env::temp_dir().join(format!(
@@ -10053,6 +10065,7 @@ fn native_nemochonk_selects_checkpoint_budget_and_mistral5_chat() {
 #[cfg(test)]
 #[test]
 fn bailing_embedding_preflight_and_device_agree_at_cache_boundaries() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     const TEST: &str = "native::bailing_embedding_preflight_and_device_agree_at_cache_boundaries";
     let Ok(mode) = std::env::var("VF_TEST_BAILING_AT_BOUNDARY") else {
         for (mode, row_cache) in [("auto", "0"), ("always", "1"), ("never", "1")] {
@@ -10159,6 +10172,7 @@ fn bailing_embedding_preflight_and_device_agree_at_cache_boundaries() {
 
 #[test]
 fn specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary() {
+    let _arbiter_guard = crate::native::global_arbiter_test_lock();
     const TEST: &str = "native::specialized_embedding_preflight_keeps_loader_placement_at_the_fit_boundary";
     let Ok(mode) = std::env::var("VF_TEST_SPECIALIZED_EMBED_POLICY") else {
         for mode in ["auto", "never", "auto-cache"] {
@@ -11125,6 +11139,7 @@ mod cache_probe_tests {
 
     #[tokio::test]
     async fn cache_probe_cold_has_no_side_effects() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock_async().await;
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = Arc::new(load(&fixture.0, PrecisionMode::Auto));
         let dir = tempfile::tempdir().unwrap();
@@ -11292,6 +11307,7 @@ mod cache_probe_tests {
     /// A cancelled probe stops before its blocking part.
     #[tokio::test]
     async fn cache_probe_stops_when_cancelled() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock_async().await;
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let native = Arc::new(load(&fixture.0, PrecisionMode::Exact));
         let dir = tempfile::tempdir().unwrap();
@@ -11761,6 +11777,7 @@ mod multimodal_tests {
 
     #[test]
     fn native_inkling2_multimodal_modalities_guardrails_and_render_boundaries() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let fixture = inkling2_fixture::session_fixture();
         // Extend synthetic Inkling-2 config with vision_config and <|content_image|> in tokenizer.
         let mut cfg: Value = serde_json::from_slice(&std::fs::read(fixture.0.join("config.json")).unwrap()).unwrap();
@@ -11893,6 +11910,7 @@ mod multimodal_tests {
 
     #[test]
     fn native_deepseek41_multimodal_modalities_guardrails_and_render_boundaries() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let mut cfg: Value =
             serde_json::from_slice(&std::fs::read(fixture.0.join("config.json")).unwrap()).unwrap();
@@ -12267,6 +12285,7 @@ mod multimodal_tests {
 
     #[test]
     fn tool_choice_none_preserves_tool_prompt_prefix_and_disables_tool_parsing() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         let (fixture, _) = deepseek41_fixture::Fixture::new();
         let config = TextModelConfig {
             id: "tool-choice-none-test".into(),
@@ -12800,6 +12819,7 @@ mod multimodal_tests {
 
     #[test]
     fn qwen27_streamed_embed_16g_host_cache_is_32mib_and_deducts_wired() {
+        let _arbiter_guard = crate::native::global_arbiter_test_lock();
         use std::io::Write as _;
         let gib = 1u64 << 30;
         let dir = tempfile::tempdir().unwrap();
