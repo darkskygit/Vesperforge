@@ -36,9 +36,9 @@ use crate::moss_lora::Sha256;
 use crate::quant_config::{QuantSpec, Source};
 use crate::text::{SNAPSHOT_BLOCK, SnapshotCell, SnapshotRecord, TextError, TextSession};
 
-const DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-nax";
-const NAX_FP32_DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-nax-fp32";
-const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-non-nax";
+const DIALECT: &[u8] = b"vesperforge/session-snapshot/v4-nax";
+const NAX_FP32_DIALECT: &[u8] = b"vesperforge/session-snapshot/v4-nax-fp32";
+const NON_NAX_DIALECT: &[u8] = b"vesperforge/session-snapshot/v4-non-nax";
 const ANCHOR_HEADER: usize = 8;
 const QSA_CELLS_PER_LAYER: usize = 8;
 
@@ -3281,10 +3281,15 @@ mod tests {
     #[test]
     fn nax_snapshot_epoch_separates_non_nax_and_invalidates_v1_cache() {
         const V1_DIALECT: &[u8] = b"vesperforge/session-snapshot/v1";
+        const V3_DIALECT: &[u8] = b"vesperforge/session-snapshot/v3-nax";
         let domain = Domain::new([42; 32], vec![1, 2, 3]);
         let tokens = [7_u32; SNAPSHOT_BLOCK];
         let v1 = domain
             .keys_for_dialect(V1_DIALECT)
+            .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
+            .unwrap();
+        let v3 = domain
+            .keys_for_dialect(V3_DIALECT)
             .attention(None, SNAPSHOT_BLOCK as u64, &tokens, &[])
             .unwrap();
         let nax = domain
@@ -3327,8 +3332,11 @@ mod tests {
             assert_eq!(handle.join().unwrap(), expected_dialect);
         }
         assert_ne!(nax.key, v1.key);
+        assert_ne!(nax.key, v3.key);
         assert_ne!(nax_fp32.key, v1.key);
+        assert_ne!(nax_fp32.key, v3.key);
         assert_ne!(non_nax.key, v1.key);
+        assert_ne!(non_nax.key, v3.key);
         assert_ne!(nax.key, nax_fp32.key);
         assert_ne!(nax.key, non_nax.key);
         assert_ne!(nax_fp32.key, non_nax.key);

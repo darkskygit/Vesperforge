@@ -1787,7 +1787,7 @@ impl TextEngine {
             let lane = self.lanes[slot].as_ref().expect("open lane");
             facts.dflash2_ready
                 && lane.greedy_speculative()
-                && facts.plan == Plan::DFLASH2_NAX_VERIFY
+                && facts.plan.without(Plan::K_QWEN27_ROT4_KV) == Plan::DFLASH2_NAX_VERIFY
                 && facts.context_left >= 2
                 && lane.remaining() >= 2
         }).count();
@@ -1796,7 +1796,7 @@ impl TextEngine {
             dflash2_nax_ready == 1
                 && facts[i].dflash2_ready
                 && lane.greedy_speculative()
-                && facts[i].plan == Plan::DFLASH2_NAX_VERIFY
+                && facts[i].plan.without(Plan::K_QWEN27_ROT4_KV) == Plan::DFLASH2_NAX_VERIFY
                 && facts[i].context_left >= 2
                 && lane.remaining() >= 2
         };
@@ -1839,6 +1839,7 @@ impl TextEngine {
             if !lane.greedy_speculative() {
                 if device_supports_sampled_mtp
                     && plan_allows_mtp
+                    && plan.for_sampled_decode().for_decode().is_exact()
                     && lane.sampled_speculative(facts.mode)
                     && facts.mtp_ready
                     && facts.context_left >= 2
@@ -2860,7 +2861,7 @@ fn settle_dflash2_step<T>(
         Ok(step) => step.nonfinite || step.count == 0,
         Err(err) => err.is_dflash2_nonfinite(),
     };
-    if plan.intersects(Plan::DFLASH2_NAX_VERIFY) && nonfinite {
+    if plan.intersects(Plan::DFLASH2_NAX_VERIFY.union(Plan::K_QWEN27_ROT4_KV)) && nonfinite {
         set_exact(target)?;
         return verify(target);
     }
