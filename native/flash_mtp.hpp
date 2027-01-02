@@ -912,6 +912,12 @@ private:
     int level_ = levels.front();
 };
 
+struct SampledDraft {
+    Array q_probs;
+    uint32_t token = 0;
+    uint64_t abs_pos = 0;
+};
+
 struct State {
     AttentionCache attention;            // Head K/V, index bank (QSA layer, no GDN or PLE).
     CopyHistory copy;                    // Committed trunk inputs on this head's timeline.
@@ -921,6 +927,7 @@ struct State {
     int32_t pending_position = 0;        // Trunk position of `pending`.
     bool consumed = false;               // `pending` is already folded with its successor.
     bool valid = true;                   // False once the trunk advanced outside the timeline.
+    std::optional<SampledDraft> sampled_draft;
     Stats stats;
 
     explicit State(int context_len) { attention.max_capacity = context_len; }
@@ -932,6 +939,7 @@ struct State {
         valid = false;
         pending.reset();
         shortlist = {};
+        sampled_draft.reset();
     }
 };
 

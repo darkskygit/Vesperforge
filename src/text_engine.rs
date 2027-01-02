@@ -453,6 +453,26 @@ pub trait Device {
         max_rows: usize,
         constraint: &mut Constraint,
     ) -> Result<MtpStep, TextError>;
+    /// Whether this device supports lossless rejection-sampling MTP for sampled decode.
+    fn supports_sampled_mtp(&self) -> bool {
+        false
+    }
+    /// Propose a sampled draft token for `slot` at `token` under `readout`.
+    fn mtp_draft_sampled(&mut self, _slot: usize, _token: u32, _readout: &Readout) -> Result<u32, TextError> {
+        Err(TextError::other("this device does not support sampled MTP drafting".into()))
+    }
+    /// Verify one sampled `[token, draft]` pair for `slot` with exact rejection sampling.
+    fn mtp_verify_sampled(
+        &mut self,
+        _slot: usize,
+        _token: u32,
+        _draft: u32,
+        _max_rows: usize,
+        _readout: &Readout,
+        _constraint: Option<&mut Constraint>,
+    ) -> Result<MtpStep, TextError> {
+        Err(TextError::other("this device does not support sampled MTP verification".into()))
+    }
     /// Propose an external DFlash2 draft block anchored at `token`. Returns whether a draft is armed.
     fn dflash2_propose(&mut self, _slot: usize, _token: u32, _readout: &Readout) -> Result<bool, TextError> {
         Ok(false)
@@ -687,6 +707,14 @@ impl Lane {
         self.readout.spec.temperature.is_finite()
             && self.readout.spec.temperature == 0.0
             && self.readout.spec.presence_penalty == 0.0
+            && (self.readout.mask.is_none() || self.constraint.is_some())
+    }
+
+    fn sampled_speculative(&self, mode: PrecisionMode) -> bool {
+        mode.allows_certified_defaults()
+            && self.readout.spec.temperature.is_finite()
+            && self.readout.spec.temperature > 0.0
+            && self.readout.spec.presence_penalty.is_finite()
             && (self.readout.mask.is_none() || self.constraint.is_some())
     }
 }
@@ -928,23 +956,33 @@ impl TextEngine {
     pub fn set_mask(&mut self, lane: LaneId, mask: Option<Arc<TokenMask>>) {
         if let Some(lane) = self.lane_mut(lane) {
             let was_greedy = lane.greedy_speculative();
+            let had_mask_or_constraint = lane.readout.mask.is_some() || lane.constraint.is_some();
             lane.constraint = None;
             lane.readout.mask = mask;
-            if was_greedy && !lane.greedy_speculative() {
+            if (was_greedy && !lane.greedy_speculative())
+                || (lane.readout.mask.is_some() && (had_mask_or_constraint || lane.readout.spec.temperature > 0.0))
+            {
                 lane.draft = None;
                 lane.dflash2_armed = false;
             }
         }
     }
 
-    /// Attach or clear a multi-step grammar constraint for greedy speculative verification.
+    /// Attach or clear a multi-step grammar constraint for greedy or sampled speculative verification.
     /// Keeps `readout.mask` in sync so single-row fallbacks stay constrained.
     pub fn set_constraint(&mut self, lane: LaneId, constraint: Option<Constraint>) {
         if let Some(lane) = self.lane_mut(lane) {
             lane.readout.mask = constraint.as_ref().map(Constraint::mask);
             lane.constraint = constraint;
-            if !lane.greedy_speculative() {
+            let keep_draft = lane.greedy_speculative()
+                || (lane.readout.spec.temperature.is_finite()
+                    && lane.readout.spec.temperature > 0.0
+                    && lane.readout.spec.presence_penalty.is_finite()
+                    && (lane.readout.mask.is_none() || lane.constraint.is_some()));
+            if !keep_draft {
                 lane.draft = None;
+            }
+            if !lane.greedy_speculative() {
                 lane.dflash2_armed = false;
             }
         }
@@ -1775,8 +1813,9 @@ impl TextEngine {
         self.decode_cursors.insert(plan, group.last().expect("a ready lane") + 1);
         let plan_allows_mtp = self.device.allows_mtp(plan);
         let plan_allows_single_dflash2 = self.device.allows_dflash2(plan, 1);
-        let (mut sampled, mut verify, mut dflash2, mut plain) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let device_supports_sampled_mtp = self.device.supports_sampled_mtp();
+        let (mut sampled, mut verify_sampled, mut verify, mut dflash2, mut plain) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for slot in group {
             let facts = self.device.facts(slot);
             if facts.context_left == 0 {
@@ -1786,9 +1825,21 @@ impl TextEngine {
             let lane = self.slot(slot);
             let Phase::Decode(token) = lane.phase else { unreachable!("decode lane") };
             if !lane.greedy_speculative() {
-                lane.draft = None;
-                lane.dflash2_armed = false;
-                sampled.push((slot, token));
+                if device_supports_sampled_mtp
+                    && plan_allows_mtp
+                    && lane.sampled_speculative(facts.mode)
+                    && facts.mtp_ready
+                    && facts.context_left >= 2
+                    && lane.remaining() >= 2
+                {
+                    lane.dflash2_armed = false;
+                    let max_rows = usize::try_from(lane.remaining()).unwrap_or(usize::MAX).min(facts.context_left);
+                    verify_sampled.push((slot, token, max_rows));
+                } else {
+                    lane.draft = None;
+                    lane.dflash2_armed = false;
+                    sampled.push((slot, token));
+                }
             } else if plan_allows_single_dflash2
                 && facts.dflash2_ready
                 && facts.context_left >= 2
@@ -1810,6 +1861,24 @@ impl TextEngine {
                 lane.dflash2_armed = false;
                 plain.push((slot, token));
             }
+        }
+        let solo_sampled_mtp = if verify_sampled.len() == 1
+            && sampled.is_empty()
+            && verify.is_empty()
+            && dflash2.is_empty()
+            && plain.is_empty()
+        {
+            verify_sampled.pop()
+        } else {
+            for (slot, token, _) in verify_sampled.drain(..) {
+                self.slot(slot).draft = None;
+                sampled.push((slot, token));
+            }
+            None
+        };
+        if let Some((slot, token, max_rows)) = solo_sampled_mtp {
+            self.verify_sampled(slot, token, max_rows, events);
+            return;
         }
         let solo_dflash2 = if dflash2.len() == 1 && verify.is_empty() && plain.is_empty() {
             dflash2.pop()
@@ -2032,6 +2101,70 @@ impl TextEngine {
             }
         } else {
             self.fail(slot, error, events);
+        }
+    }
+
+    fn decode_sampled_fallback(&mut self, slot: usize, token: u32, readout: Readout, events: &mut Vec<Event>) {
+        let outcomes = self.device.decode_sampled(&[(slot, token, readout)]);
+        for (slot, outcome) in lanes_with(&[slot], outcomes) {
+            match outcome {
+                Ok(next) => {
+                    let mut advance_err = None;
+                    if let Some(constraint) = &mut self.slot(slot).constraint {
+                        if let Err(err) = constraint.advance(next) {
+                            advance_err = Some(TextError::other(err.to_string()));
+                        } else {
+                            let mask = constraint.mask();
+                            self.slot(slot).readout.mask = Some(mask);
+                        }
+                    }
+                    if let Some(error) = advance_err {
+                        self.fail(slot, error, events);
+                    } else {
+                        self.commit(slot, &[next], events);
+                    }
+                }
+                Err(error) => self.fail(slot, error, events),
+            }
+        }
+    }
+
+    fn verify_sampled(&mut self, slot: usize, token: u32, max_rows: usize, events: &mut Vec<Event>) {
+        let readout = self.slot(slot).readout.clone();
+        let draft = match self.slot(slot).draft.take() {
+            Some(draft) => draft,
+            None => match self.device.mtp_draft_sampled(slot, token, &readout) {
+                Ok(draft) => draft,
+                Err(_) => {
+                    self.decode_sampled_fallback(slot, token, readout, events);
+                    return;
+                }
+            },
+        };
+        let mut constraint = self.slot(slot).constraint.take();
+        let outcome = self.device.mtp_verify_sampled(
+            slot,
+            token,
+            draft,
+            max_rows,
+            &readout,
+            constraint.as_mut(),
+        );
+        if let Some(constraint) = constraint {
+            let mask = constraint.mask();
+            self.slot(slot).readout.mask = Some(mask);
+            self.slot(slot).constraint = Some(constraint);
+        }
+        match outcome {
+            Ok(step) if step.count > 0 => {
+                self.slot(slot).draft = step.proposal();
+                self.commit(slot, step.committed(), events);
+            }
+            Ok(_) | Err(_) => {
+                self.slot(slot).draft = None;
+                let fallback_readout = self.slot(slot).readout.clone();
+                self.decode_sampled_fallback(slot, token, fallback_readout, events);
+            }
         }
     }
 
@@ -3219,6 +3352,30 @@ impl Device for ModelDevice<'_> {
             session.set_plan(Plan::EXACT)?;
             session.decode_sampled(token, &SamplingSpec::default(), Some(mask_words), None)
         })
+    }
+
+    fn supports_sampled_mtp(&self) -> bool {
+        self.model.supports_sampled_mtp()
+    }
+
+    fn mtp_draft_sampled(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<u32, TextError> {
+        self.lane_mut(slot)
+            .session
+            .mtp_draft_sampled(token, &readout.spec, readout.mask_words())
+    }
+
+    fn mtp_verify_sampled(
+        &mut self,
+        slot: usize,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        readout: &Readout,
+        constraint: Option<&mut Constraint>,
+    ) -> Result<MtpStep, TextError> {
+        self.lane_mut(slot)
+            .session
+            .mtp_verify_sampled(token, draft, max_rows, &readout.spec, constraint)
     }
 
     fn dflash2_propose(&mut self, slot: usize, token: u32, readout: &Readout) -> Result<bool, TextError> {
@@ -8978,5 +9135,222 @@ mod tests {
         // Must stop before appending the overflowing chunk (8256 = 64 + 2*4096; never reaches 12352 or 36928).
         assert_eq!(max_cursor_before_restart.load(Ordering::Acquire), 64 + 4096 * 2);
         assert!(!engine.has_work());
+    }
+
+    #[test]
+    fn sampled_mtp_scheduling_and_fallback_guards() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct SampledMtpFake {
+            modes: std::collections::BTreeMap<usize, PrecisionMode>,
+            plain_plans: std::collections::BTreeMap<usize, Plan>,
+            draft_calls: Arc<AtomicUsize>,
+            verify_calls: Arc<AtomicUsize>,
+            decode_sampled_calls: Arc<AtomicUsize>,
+            fail_first_verify: Arc<AtomicBool>,
+        }
+
+        impl Device for SampledMtpFake {
+            fn decode_width(&self) -> usize { 4 }
+            fn defers_prefill(&self) -> bool { false }
+            fn set_context_limit(&mut self, _: usize, _: usize) -> Result<(), TextError> { Ok(()) }
+            fn allows_mtp(&self, plan: Plan) -> bool { plan.is_exact() }
+            fn supports_sampled_mtp(&self) -> bool { true }
+            fn open(&mut self, slot: usize, open: SessionOpen) -> Result<Opened, TextError> {
+                self.modes.insert(slot, open.mode);
+                self.plain_plans.insert(slot, open.plan);
+                Ok(Opened::default())
+            }
+            fn close(&mut self, slot: usize) {
+                self.modes.remove(&slot);
+                self.plain_plans.remove(&slot);
+            }
+            fn facts(&self, slot: usize) -> Facts {
+                let mode = self.modes.get(&slot).copied().unwrap_or(PrecisionMode::Exact);
+                let plain_plan = self.plain_plans.get(&slot).copied().unwrap_or(Plan::EXACT);
+                Facts {
+                    plan: plain_plan,
+                    plain_plan,
+                    guard_nax_width: false,
+                    mode,
+                    context_left: 64,
+                    prefill_remaining: 0,
+                    mtp_ready: true,
+                    dflash2_ready: false,
+                    copy_ready: false,
+                    capture_due: false,
+                    prefill_cohort: None,
+                    has_media: false,
+                }
+            }
+            fn prefill(&mut self, _: usize, _: &Readout) -> Result<Option<u32>, TextError> {
+                Ok(Some(10))
+            }
+            fn prefill_cohort(&mut self, slots: &[usize], _: &[Readout]) -> Vec<Result<CohortPrefill, TextError>> {
+                slots
+                    .iter()
+                    .map(|_| Ok(CohortPrefill { chunks: Vec::new(), seed: Some(10) }))
+                    .collect()
+            }
+            fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
+                lanes.iter().map(|&(_, tok)| Ok(tok + 1)).collect()
+            }
+            fn decode_one(&mut self, _: usize, tok: u32, _: &Readout) -> Result<u32, TextError> {
+                self.decode_sampled_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(tok + 1)
+            }
+            fn mtp_draft(&mut self, _: usize, _: u32) -> Result<u32, TextError> {
+                panic!("greedy mtp_draft must not run for sampled lanes")
+            }
+            fn mtp_verify(&mut self, _: &[(usize, u32, u32, usize)]) -> Vec<Result<MtpStep, TextError>> {
+                panic!("greedy mtp_verify must not run for sampled lanes")
+            }
+            fn mtp_verify_constrained(
+                &mut self, _: usize, _: u32, _: u32, _: usize, _: &mut Constraint,
+            ) -> Result<MtpStep, TextError> {
+                panic!("greedy mtp_verify_constrained must not run for sampled lanes")
+            }
+            fn mtp_draft_sampled(&mut self, _: usize, tok: u32, _: &Readout) -> Result<u32, TextError> {
+                self.draft_calls.fetch_add(1, Ordering::AcqRel);
+                Ok(tok + 1)
+            }
+            fn mtp_verify_sampled(
+                &mut self, _: usize, tok: u32, draft: u32, _: usize, _: &Readout, _: Option<&mut Constraint>,
+            ) -> Result<MtpStep, TextError> {
+                self.verify_calls.fetch_add(1, Ordering::AcqRel);
+                if self.fail_first_verify.swap(false, Ordering::AcqRel) {
+                    return Ok(MtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: u32::MAX });
+                }
+                let mut tokens = [0; MTP_VERIFY_ROWS];
+                tokens[0] = draft;
+                tokens[1] = draft + 1;
+                let _ = tok;
+                Ok(MtpStep { tokens, count: 2, draft: draft + 2 })
+            }
+            fn dflash2_verify_constrained(
+                &mut self, _: usize, _: u32, _: usize, _: &Readout, _: &mut Constraint,
+            ) -> Result<DFlash2Step, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn copy_step(&mut self, _: usize, _: u32, _: usize) -> Result<CopyStep, TextError> {
+                Err(TextError::other("unused".into()))
+            }
+            fn capture(&mut self, _: usize, _: bool) -> Result<Option<[u8; 32]>, TextError> { Ok(None) }
+            fn evict(&mut self) -> u64 { 0 }
+            fn now(&self) -> Duration { Duration::ZERO }
+        }
+
+        let sampled_spec = SamplingSpec {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: Some(40),
+            seed: 7,
+            presence_penalty: 0.0,
+            ..SamplingSpec::default()
+        };
+        let open_with = |mode: PrecisionMode, plan: Plan| SessionOpen {
+            prompt: vec![1, 2, 3],
+            context: Some(64),
+            stop_ids: Vec::new(),
+            mode,
+            plan,
+            mtp: true,
+            dflash2: false,
+            snapshots: None,
+            media: Vec::new(),
+            qsa_paging: QsaPagingPolicy::Disabled,
+        };
+
+        // 1. PrecisionMode::Exact with T > 0 stays on decode_sampled.
+        {
+            let draft_calls = Arc::new(AtomicUsize::new(0));
+            let verify_calls = Arc::new(AtomicUsize::new(0));
+            let decode_sampled_calls = Arc::new(AtomicUsize::new(0));
+            let mut engine = TextEngine::new(Box::new(SampledMtpFake {
+                modes: Default::default(),
+                plain_plans: Default::default(),
+                draft_calls: Arc::clone(&draft_calls),
+                verify_calls: Arc::clone(&verify_calls),
+                decode_sampled_calls: Arc::clone(&decode_sampled_calls),
+                fail_first_verify: Arc::new(AtomicBool::new(false)),
+            }));
+            engine.admit(LaneSpec {
+                open: open_with(PrecisionMode::Exact, Plan::EXACT),
+                readout: Readout { spec: sampled_spec.clone(), mask: None },
+                limit: 4,
+            }).unwrap();
+            while engine.has_work() {
+                engine.tick();
+            }
+            assert_eq!(draft_calls.load(Ordering::Acquire), 0);
+            assert_eq!(verify_calls.load(Ordering::Acquire), 0);
+            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 3);
+        }
+
+        // 2. PrecisionMode::Auto W=1 uses sampled MTP even if plain_plan has greedy NAX bits
+        //    (for_sampled_decode strips them to Plan::EXACT), reuses proposals, and falls back
+        //    cleanly to decode_sampled when verify returns count == 0.
+        {
+            let draft_calls = Arc::new(AtomicUsize::new(0));
+            let verify_calls = Arc::new(AtomicUsize::new(0));
+            let decode_sampled_calls = Arc::new(AtomicUsize::new(0));
+            let mut engine = TextEngine::new(Box::new(SampledMtpFake {
+                modes: Default::default(),
+                plain_plans: Default::default(),
+                draft_calls: Arc::clone(&draft_calls),
+                verify_calls: Arc::clone(&verify_calls),
+                decode_sampled_calls: Arc::clone(&decode_sampled_calls),
+                fail_first_verify: Arc::new(AtomicBool::new(true)),
+            }));
+            engine.admit(LaneSpec {
+                open: open_with(PrecisionMode::Auto, Plan::C_VERIFY_NAX_QMV),
+                readout: Readout { spec: sampled_spec.clone(), mask: None },
+                limit: 6,
+            }).unwrap();
+            let mut emitted = Vec::new();
+            while engine.has_work() {
+                for ev in engine.tick() {
+                    match ev {
+                        Event::Started { token, .. } => emitted.push(token),
+                        Event::Tokens { tokens, .. } => emitted.extend(tokens),
+                        Event::Failed { error, .. } => panic!("unexpected failure: {error}"),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(emitted.len(), 6);
+            assert_eq!(draft_calls.load(Ordering::Acquire), 2);
+            assert_eq!(verify_calls.load(Ordering::Acquire), 3);
+            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 1);
+        }
+
+        // 3. W=2 sampled lanes stay on batched decode_sampled instead of sampled MTP.
+        {
+            let draft_calls = Arc::new(AtomicUsize::new(0));
+            let verify_calls = Arc::new(AtomicUsize::new(0));
+            let decode_sampled_calls = Arc::new(AtomicUsize::new(0));
+            let mut engine = TextEngine::new(Box::new(SampledMtpFake {
+                modes: Default::default(),
+                plain_plans: Default::default(),
+                draft_calls: Arc::clone(&draft_calls),
+                verify_calls: Arc::clone(&verify_calls),
+                decode_sampled_calls: Arc::clone(&decode_sampled_calls),
+                fail_first_verify: Arc::new(AtomicBool::new(false)),
+            }));
+            for _ in 0..2 {
+                engine.admit(LaneSpec {
+                    open: open_with(PrecisionMode::Auto, Plan::EXACT),
+                    readout: Readout { spec: sampled_spec.clone(), mask: None },
+                    limit: 3,
+                }).unwrap();
+            }
+            while engine.has_work() {
+                engine.tick();
+            }
+            assert_eq!(draft_calls.load(Ordering::Acquire), 0);
+            assert_eq!(verify_calls.load(Ordering::Acquire), 0);
+            assert_eq!(decode_sampled_calls.load(Ordering::Acquire), 4);
+        }
     }
 }

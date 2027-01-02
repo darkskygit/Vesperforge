@@ -4299,6 +4299,334 @@ uint32_t mtp_draft(Session& session, uint32_t token) {
     return draft.item<uint32_t>();
 }
 
+uint32_t qwen27_mtp_draft_sampled(Session& session, uint32_t token, const sampling::Params& sample,
+                                  std::span<const uint32_t> mask_words,
+                                  std::span<const uint32_t> seen_words) {
+    const auto& model = session.model;
+    if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("sampled MTP draft requires Dense Qwen on GPU");
+    }
+    if (!session.mtp || !session.mtp->valid || !session.mtp->pending || session.mtp->consumed) {
+        throw std::logic_error("MTP draft needs an undrafted trunk row");
+    }
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f)) {
+        throw std::invalid_argument("sampled MTP draft requires finite positive temperature");
+    }
+    auto& head = *session.mtp;
+    if (token >= static_cast<uint32_t>(model.weights.embedding_vocab(embedding_name))) {
+        throw std::invalid_argument("MTP draft token exceeds the vocabulary");
+    }
+    const int32_t p = head.pending_position;
+    const int32_t position_row[] = {p, p, p};
+    std::array<std::weak_ptr<Array::Data>, 2> kv;
+    if (head.kv.keys) {
+        kv = {head.kv.keys->data_shared_ptr(), head.kv.values->data_shared_ptr()};
+    }
+    const int kv_len_before = head.kv.length;
+    const auto stats_before = head.stats;
+    qwen27_mtp::Pairs pairs{*head.pending, Array(&token, {1}, mx::uint32),
+                            Array(position_row, {1, 3}, mx::int32)};
+    auto scores = qwen27_mtp::draft_full_scores(model.weights, qwen27_mtp::qwen27, model.rotary, head, pairs);
+    auto drafted = sampling::sample_draft_probs(scores, sample, mask_words, seen_words);
+    std::vector<Array> roots{drafted.readout, drafted.q_probs};
+    qwen27_mtp::retain(roots, head);
+    if (std::any_of(kv.begin(), kv.end(), [](const auto& data) { return data.use_count() > 1; })) {
+        mx::synchronize();
+    }
+    mx::eval(std::move(roots));
+    const auto* out = drafted.readout.data<uint32_t>();
+    if (!out[0]) {
+        head.kv.length = kv_len_before;
+        head.stats = stats_before;
+        head.sampled_draft.reset();
+        throw NonFiniteMtpLogits();
+    }
+    const uint32_t draft_id = out[1];
+    head.consumed = true;
+    head.sampled_draft = qwen27_mtp::SampledDraft{std::move(drafted.q_probs), draft_id, sample.abs_pos};
+    return draft_id;
+}
+
+void verify_mtp2_sampled(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
+                         uint32_t max_rows, const sampling::Params& sample,
+                         std::span<const uint32_t> seen0_words, MtpStep& result,
+                         const GreedyGrammarOracle* grammar = nullptr) {
+    const auto& model = session.model;
+    if (!model.dense_27b || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("sampled MTP verification requires Dense Qwen on GPU");
+    }
+    if (max_rows < 2) {
+        throw std::invalid_argument("MTP verification needs room for two rows");
+    }
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f) ||
+        !std::isfinite(sample.presence_penalty)) {
+        throw std::invalid_argument("sampled MTP verification requires finite sampling parameters");
+    }
+    if (!session.mtp || !session.mtp->valid || !session.mtp->pending || !session.mtp->consumed) {
+        throw std::logic_error("MTP verification needs a drafted session");
+    }
+    auto& head = *session.mtp;
+    if (head.pending_position + 1 != position) {
+        throw std::invalid_argument("MTP verification position does not follow the head");
+    }
+    const auto& w = model.weights;
+    const auto embed_vocab = static_cast<uint32_t>(w.embedding_vocab(embedding_name));
+    const auto vocab = static_cast<uint32_t>(w.projection_rows(head_name));
+    if (tok0 >= embed_vocab || draft1 >= embed_vocab) {
+        throw std::invalid_argument("MTP verification token exceeds the vocabulary");
+    }
+    const size_t word_count = (static_cast<size_t>(vocab) + 31u) / 32u;
+    const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+    const bool has_seen = (sample.flags & sampling::flag_seen) != 0 && sample.presence_penalty != 0.0f;
+    if (has_seen && seen0_words.size() != word_count) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
+    if (!head.sampled_draft || head.sampled_draft->token != draft1 ||
+        head.sampled_draft->abs_pos != sample.abs_pos) {
+        head.invalidate();
+        result = {{}, 0, UINT32_MAX};
+        return;
+    }
+    const Array q_probs = head.sampled_draft->q_probs;
+
+    const uint32_t ids[] = {tok0, draft1};
+    auto x = embedding(w, ids, {}, embedding_name, model.stream_count());
+    if (x.dtype() != mx::bfloat16) {
+        throw std::runtime_error("MTP verification requires BF16 activations");
+    }
+    const int32_t position_rows[] = {position, position, position,
+                                     position + 1, position + 1, position + 1};
+    const Array positions(position_rows, {2, 3}, mx::int32);
+
+    struct Savepoint {
+        std::optional<Array> conv_tail;
+        std::optional<Array> recurrent;
+        int length = 0;
+    };
+    const int layers = static_cast<int>(model.layers.size());
+    std::vector<Savepoint> saved(layers);
+    const auto before = session.capture_trunk();
+    qwen35::DecodeEvaluation pending(8, layers, 3);
+    for (int i = 0; i < layers; ++i) {
+        const auto& layer = model.layers[i];
+        auto& cache = session.layers[i].dense;
+        x = qwen35::block_with_attention(w, layer.prefix, x, [&](const Array& input) {
+            if (layer.linear) {
+                const auto name = layer.prefix + ".linear_attn";
+                const auto projected = attention_detail::delta_inputs(w, name, input, true);
+                AttentionCache* const delta = &cache.delta;
+                if (auto both = attention_detail::delta_state_rows(
+                        w, name, projected, {&delta, 1}, 2,
+                        attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled(),
+                        [&](int, int, const AttentionCache& row0) {
+                            saved[i].conv_tail = row0.conv_tail;
+                            saved[i].recurrent = row0.recurrent;
+                        })) {
+                    return w.linear(*both, name + ".out_proj", true);
+                }
+                auto first = attention_detail::delta_state(
+                    w, name, projected.lane(0), cache.delta,
+                    attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled());
+                saved[i].conv_tail = cache.delta.conv_tail;
+                saved[i].recurrent = cache.delta.recurrent;
+                pending.keep(*saved[i].conv_tail);
+                pending.keep(*saved[i].recurrent);
+                auto second = attention_detail::delta_state(
+                    w, name, projected.lane(1), cache.delta,
+                    attention_detail::DeltaVariant::DenseQwen, gdn::decode_enabled());
+                return w.linear(mx::concatenate({first, second}, 0), name + ".out_proj", true);
+            }
+            const auto name = layer.prefix + ".self_attn";
+            saved[i].length = cache.length;
+            auto state = qwen35::full_state_pair(w, name, qwen35::full_inputs(w, name, input, true),
+                                                 positions, cache, model.rotary,
+                                                 head.options.causal_pair_sdpa);
+            return w.linear(state, name + ".o_proj", true);
+        }, true);
+        pending.keep(cache);
+        pending.submit(i + 1, x);
+    }
+    auto normed = qwen35::norm(w, x, qwen35::norm_name);
+    auto scores = w.linear(normed, head_name, true);
+    if (scores.shape() != mx::Shape{2, static_cast<int>(vocab)}) {
+        session.restore_trunk(before);
+        throw std::runtime_error("invalid MTP verification logits shape");
+    }
+    const auto head_input = head.options.pre_norm_hidden ? x : normed;
+    pending.finish(scores, head_input);
+
+    const auto rollback_all = [&] {
+        session.restore_trunk(before);
+        head.invalidate();
+        result = {{}, 0, UINT32_MAX};
+    };
+
+    sampling::Params params0 = sample;
+    if (has_grammar) {
+        params0.flags |= sampling::flag_mask;
+    } else {
+        params0.flags &= ~sampling::flag_mask;
+    }
+    if (!has_seen) {
+        params0.flags &= ~sampling::flag_seen;
+    }
+    std::vector<uint32_t> mask_scratch;
+    if (has_grammar) {
+        mask_scratch.resize(word_count);
+        if (!grammar->fill_mask(grammar->ctx, 0, mask_scratch.data(), word_count)) {
+            rollback_all();
+            return;
+        }
+    }
+    const auto seen0_span = has_seen ? seen0_words : std::span<const uint32_t>{};
+    auto row0_scores = mx::slice(scores, {0, 0}, {1, static_cast<int>(vocab)});
+    auto r0 = sampling::rejection_verify_row0(
+        row0_scores, q_probs, draft1, params0,
+        has_grammar ? std::span<const uint32_t>(mask_scratch) : std::span<const uint32_t>{},
+        seen0_span);
+    mx::eval(r0);
+    const auto* r0_words = r0.data<uint32_t>();
+    if (!r0_words[0]) {
+        rollback_all();
+        return;
+    }
+    const uint32_t emitted0 = r0_words[2];
+    const bool accepted = (r0_words[1] != 0u) && !session.stops(emitted0);
+    if (has_grammar && !grammar->advance_token(grammar->ctx, 0, emitted0)) {
+        rollback_all();
+        return;
+    }
+
+    std::vector<uint32_t> seen1_buf;
+    uint32_t emitted1 = emitted0;
+    if (accepted) {
+        sampling::Params params1 = params0;
+        params1.abs_pos = sample.abs_pos + 1u;
+        if (has_grammar && !grammar->fill_mask(grammar->ctx, 1, mask_scratch.data(), word_count)) {
+            rollback_all();
+            return;
+        }
+        std::span<const uint32_t> seen1_span;
+        if (has_seen) {
+            seen1_buf.assign(seen0_words.begin(), seen0_words.end());
+            if ((draft1 >> 5) < seen1_buf.size()) {
+                seen1_buf[draft1 >> 5] |= 1u << (draft1 & 31u);
+            }
+            seen1_span = seen1_buf;
+        }
+        auto row1_scores = mx::slice(scores, {1, 0}, {2, static_cast<int>(vocab)});
+        auto r1 = sampling::sample_readout(
+            row1_scores, {&params1, 1},
+            has_grammar ? std::span<const uint32_t>(mask_scratch) : std::span<const uint32_t>{},
+            seen1_span);
+        mx::eval(r1);
+        const auto* r1_words = r1.data<uint32_t>();
+        if (!r1_words[0]) {
+            rollback_all();
+            return;
+        }
+        emitted1 = r1_words[1];
+        if (has_grammar && !grammar->advance_token(grammar->ctx, 1, emitted1)) {
+            rollback_all();
+            return;
+        }
+    }
+
+    for (int i = 0; i < layers; ++i) {
+        auto& cache = session.layers[i].dense;
+        if (model.layers[i].linear) {
+            if (!accepted) {
+                cache.delta.conv_tail = std::move(saved[i].conv_tail);
+                cache.delta.recurrent = std::move(saved[i].recurrent);
+            }
+        } else {
+            cache.length = saved[i].length + (accepted ? 2 : 1);
+        }
+    }
+
+    ++head.stats.verify_steps;
+    head.sampled_draft.reset();
+    if (accepted) {
+        ++head.stats.accepted;
+        result.tokens[0] = draft1;
+        result.tokens[1] = emitted1;
+        result.count = 2;
+    } else {
+        result.tokens[0] = emitted0;
+        result.tokens[1] = emitted0;
+        result.count = 1;
+    }
+    head.stats.committed += result.count;
+    result.draft = UINT32_MAX;
+
+    const int last = static_cast<int>(result.count) - 1;
+    const uint32_t last_emitted = result.tokens[last];
+    if (session.stops(last_emitted) || result.count + 1u >= max_rows) {
+        if (result.count == 1u) {
+            head.pending = qwen27_mtp::own_row(head_input, 0);
+            head.pending_position = position;
+            head.consumed = false;
+        } else {
+            head.invalidate();
+        }
+        return;
+    }
+
+    if (has_grammar) {
+        const bool ok_mask = grammar->fill_mask(grammar->ctx, static_cast<int>(result.count),
+                                                mask_scratch.data(), word_count);
+        const bool any_allowed = ok_mask && std::any_of(mask_scratch.begin(), mask_scratch.end(),
+                                                        [](uint32_t word) { return word != 0u; });
+        if (!any_allowed) {
+            head.invalidate();
+            return;
+        }
+    }
+
+    sampling::Params params_next = params0;
+    params_next.abs_pos = sample.abs_pos + static_cast<uint64_t>(result.count);
+    std::vector<uint32_t> seen_next_buf;
+    std::span<const uint32_t> seen_next_span;
+    if (has_seen) {
+        seen_next_buf = (result.count == 2u) ? std::move(seen1_buf)
+                                             : std::vector<uint32_t>(seen0_words.begin(), seen0_words.end());
+        if ((last_emitted >> 5) < seen_next_buf.size()) {
+            seen_next_buf[last_emitted >> 5] |= 1u << (last_emitted & 31u);
+        }
+        seen_next_span = seen_next_buf;
+    }
+
+    qwen27_mtp::Pairs pairs{head_input, Array(result.tokens, {static_cast<int>(result.count)}, mx::uint32),
+                            positions};
+    if (result.count == 1u) {
+        pairs.hidden = qwen27_mtp::rows(head_input, 0, 1);
+        pairs.positions = mx::slice(positions, {0, 0}, {1, 3});
+    }
+    const int kv_len_before = head.kv.length;
+    const auto stats_before = head.stats;
+    auto draft_scores = qwen27_mtp::draft_full_scores(w, qwen27_mtp::qwen27, model.rotary, head, pairs);
+    auto drafted = sampling::sample_draft_probs(
+        draft_scores, params_next,
+        has_grammar ? std::span<const uint32_t>(mask_scratch) : std::span<const uint32_t>{},
+        seen_next_span);
+    std::vector<Array> roots{drafted.readout, drafted.q_probs};
+    qwen27_mtp::retain(roots, head);
+    mx::eval(std::move(roots));
+    const auto* next_out = drafted.readout.data<uint32_t>();
+    if (!next_out[0]) {
+        head.kv.length = kv_len_before;
+        head.stats = stats_before;
+        head.invalidate();
+        return;
+    }
+    const uint32_t next_draft = next_out[1];
+    head.pending = qwen27_mtp::own_row(head_input, last);
+    head.pending_position = position + last;
+    head.consumed = true;
+    head.sampled_draft = qwen27_mtp::SampledDraft{std::move(drafted.q_probs), next_draft, params_next.abs_pos};
+    result.draft = next_draft;
+}
+
 
 Array flash_mtp_draft_readout(const Model& model, const Array& mixed, flash_mtp::DraftTier tier,
                               std::optional<Array>* predicted_input = nullptr) {
@@ -4566,6 +4894,89 @@ uint32_t flash_mtp_draft(Session& session, uint32_t token) {
     return draft_id;
 }
 
+Array flash_mtp_draft_scores(const Model& model, flash_mtp::State& head, const Array& hidden,
+                             const Array& tokens) {
+    if (!head.valid) {
+        throw std::logic_error("Flash MTP head timeline is invalid");
+    }
+    const auto& w = model.weights;
+    const auto& layout = *model.flash_mtp;
+    const int count = hidden.shape(0);
+    auto fused = flash_mtp::fuse(w, layout, embedding_name, hidden, tokens, true);
+    const auto attn_hc = layout.layer + ".attn_hyper_connection";
+    if (count > 1) {
+        auto history = flash_mtp::rows(fused, 0, count - 1);
+        auto mixed = hc_mix(w, attn_hc, hc_norm(history, w.get(attn_hc + ".hc_norm.weight")));
+        flash_mtp::append_cache(w, layout, model.rotary, head,
+                                flash_mtp::cache_inputs(w, layout, mixed), 0, count - 1);
+    }
+    const int32_t p = head.offset();
+    const int32_t position_row[] = {p, p, p};
+    const Array position(position_row, {1, 3}, mx::int32);
+    auto x = flash_mtp::rows(fused, count - 1, count);
+    const bool hc_v2 = flash_hc_v2::enabled(model.scoped_batch_defaults);
+    x = hc_layer(w, layout.layer, x, [&](const Array& mixed) {
+        return attention(w, layout.layer, false, mixed, position, head.attention, model.rotary, true);
+    }, [&](const Array& mixed) {
+        return moe(model, layout.layer + ".mlp", mixed, &head.decode_moe, false, layout.top_k);
+    }, hc_v2, false, false);
+    const auto readout = hc_v2 ? flash_hc_v2::project(w, layout.mixer, x, false) : std::nullopt;
+    auto mixed = readout ? readout->mixed
+                         : hc_mix(w, layout.mixer, hc_norm(x, w.get(layout.mixer + ".hc_norm.weight")));
+    auto scores = layout.draft_head
+        ? flash_mtp::project_draft_head(*layout.draft_head, mixed, false, w.pair_exact_four)
+        : w.linear(mixed, head_name);
+    if (layout.draft_head) ++flash_mtp::draft_head_calls;
+    ++head.stats.draft_rows;
+    ++head.stats.drafts;
+    ++flash_mtp::totals.draft_rows;
+    ++flash_mtp::totals.drafts;
+    return scores;
+}
+
+uint32_t flash_mtp_draft_sampled(Session& session, uint32_t token, const sampling::Params& sample,
+                                 std::span<const uint32_t> mask_words,
+                                 std::span<const uint32_t> seen_words) {
+    const auto& model = session.model;
+    if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("sampled Flash MTP draft requires Flash-Next or Qwen4 on GPU");
+    }
+    if (!session.flash_mtp || !session.flash_mtp->valid || !session.flash_mtp->pending ||
+        session.flash_mtp->consumed) {
+        throw std::logic_error("Flash MTP draft needs an undrafted trunk row");
+    }
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f)) {
+        throw std::invalid_argument("sampled MTP draft requires finite positive temperature");
+    }
+    if (token >= static_cast<uint32_t>(vocabulary)) {
+        throw std::invalid_argument("MTP draft token exceeds the vocabulary");
+    }
+    auto& head = *session.flash_mtp;
+    const auto head_before = transaction::capture(head.attention);
+    const auto stats_before = head.stats;
+    const auto totals_before = flash_mtp::totals;
+    FlashHeadBuffers buffers;
+    buffers.watch(head.attention);
+    auto scores = flash_mtp_draft_scores(model, head, *head.pending, Array(&token, {1}, mx::uint32));
+    auto drafted = sampling::sample_draft_probs(scores, sample, mask_words, seen_words);
+    std::vector<Array> roots{drafted.readout, drafted.q_probs};
+    flash_mtp::retain(roots, head);
+    buffers.wait();
+    mx::eval(std::move(roots));
+    const auto* out = drafted.readout.data<uint32_t>();
+    if (!out[0]) {
+        transaction::restore(head.attention, head_before);
+        head.stats = stats_before;
+        flash_mtp::totals = totals_before;
+        head.sampled_draft.reset();
+        throw NonFiniteMtpLogits();
+    }
+    const uint32_t draft_id = out[1];
+    head.consumed = true;
+    head.sampled_draft = flash_mtp::SampledDraft{std::move(drafted.q_probs), draft_id, sample.abs_pos};
+    return draft_id;
+}
+
 bool flash_mtp_check() {
     static const bool enabled = [] {
         const auto* value = std::getenv("VESPERFORGE_FLASH_MTP_CHECK");
@@ -4695,6 +5106,11 @@ uint32_t decode_dflash2_row(Session& session, uint32_t token, int32_t position,
 //
 // VESPERFORGE_FLASH_MTP_CHECK=1 replays the committed rows as plain decodes from a
 // savepoint and fails on the first difference (gate tooling. The replayed state is kept).
+struct FlashRow0Marks {
+    std::vector<std::optional<transaction::AttentionMark>> attention;
+    std::vector<std::optional<transaction::PleMark>> ple;
+};
+
 struct FlashVerifyOutput {
     std::array<uint32_t, flash_mtp::max_single_verify_rows> verified{};
     int count = 1;
@@ -4711,7 +5127,7 @@ FlashVerifyOutput verify_flash_trunk_rows(
     const flash_dflash2::FlashDFlash2TapBuffer* taps = nullptr, std::vector<Array>* captured_taps = nullptr,
     flash_mtp::State* mtp_head = nullptr, const sampling::Params& sample = {},
     float* probabilities = nullptr, const GreedyGrammarOracle* grammar = nullptr,
-    Array* out_scores = nullptr, int forced_commit_rows = 0) {
+    Array* out_scores = nullptr, int forced_commit_rows = 0, FlashRow0Marks* out_row0_marks = nullptr) {
     constexpr int max_rows = flash_mtp::max_single_verify_rows;
     const auto& model = session.model;
     if (model.dense_27b || model.glm || mx::default_device() != mx::Device::gpu) {
@@ -4931,9 +5347,21 @@ FlashVerifyOutput verify_flash_trunk_rows(
         throw std::runtime_error("invalid Flash MTP verification logits shape");
     }
     if (out_scores != nullptr) {
-        pending.eval(scores);
+        if (mtp_head != nullptr) {
+            pending.eval(scores, out.head_rows);
+        } else {
+            pending.eval(scores);
+        }
         hot.reset();
         *out_scores = scores;
+        if (out_row0_marks != nullptr && rows == 2) {
+            out_row0_marks->attention.resize(static_cast<size_t>(layers));
+            out_row0_marks->ple.resize(static_cast<size_t>(layers));
+            for (int i = 0; i < layers; ++i) {
+                out_row0_marks->attention[i] = after_row[i * marks];
+                out_row0_marks->ple[i] = ple_after_row[i * marks];
+            }
+        }
         if (forced_commit_rows == 0) {
             session.restore_trunk(before);
         } else if (forced_commit_rows < rows) {
@@ -7210,6 +7638,234 @@ void verify_flash_mtp2(Session& session, uint32_t tok0, uint32_t draft1, int32_t
     if (head) {
         head->copy.settle(rows, static_cast<int>(result.count));
     }
+}
+
+void verify_flash_mtp2_sampled(Session& session, uint32_t tok0, uint32_t draft1, int32_t position,
+                               uint32_t max_rows, const sampling::Params& sample,
+                               std::span<const uint32_t> seen0_words, MtpStep& result,
+                               const GreedyGrammarOracle* grammar = nullptr) {
+    const auto& model = session.model;
+    if (model.dense_27b || model.glm || !model.flash_mtp || mx::default_device() != mx::Device::gpu) {
+        throw std::invalid_argument("sampled Flash MTP verification requires Flash-Next or Qwen4 on GPU");
+    }
+    if (max_rows < 2) {
+        throw std::invalid_argument("Flash MTP verification needs room for two rows");
+    }
+    if (!std::isfinite(sample.temperature) || !(sample.temperature > 0.0f) ||
+        !std::isfinite(sample.presence_penalty)) {
+        throw std::invalid_argument("sampled MTP verification requires finite sampling parameters");
+    }
+    if (!session.flash_mtp || !session.flash_mtp->valid || !session.flash_mtp->pending ||
+        !session.flash_mtp->consumed) {
+        throw std::logic_error("Flash MTP verification needs a drafted session");
+    }
+    auto& head = *session.flash_mtp;
+    if (head.pending_position + 1 != position) {
+        throw std::invalid_argument("MTP verification position does not follow the head");
+    }
+    if (tok0 >= static_cast<uint32_t>(vocabulary) || draft1 >= static_cast<uint32_t>(vocabulary)) {
+        throw std::invalid_argument("MTP verification token exceeds the vocabulary");
+    }
+    const size_t word_count = (static_cast<size_t>(vocabulary) + 31u) / 32u;
+    const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+    const bool has_seen = (sample.flags & sampling::flag_seen) != 0 && sample.presence_penalty != 0.0f;
+    if (has_seen && seen0_words.size() != word_count) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
+    if (!head.sampled_draft || head.sampled_draft->token != draft1 ||
+        head.sampled_draft->abs_pos != sample.abs_pos) {
+        head.invalidate();
+        result = {{}, 0, UINT32_MAX};
+        return;
+    }
+    if (session.flash_dflash2) {
+        session.flash_dflash2->invalidate();
+    }
+    const Array q_probs = head.sampled_draft->q_probs;
+    const auto before = session.capture_trunk();
+    const std::array<uint32_t, 2> ids{tok0, draft1};
+    Array scores{0.0f};
+    FlashRow0Marks row0_marks;
+    auto trunk = verify_flash_trunk_rows(session, ids, position, {}, nullptr, nullptr, &head, {},
+                                         nullptr, nullptr, &scores, 2, &row0_marks);
+
+    const auto rollback_all = [&] {
+        session.restore_trunk(before);
+        head.invalidate();
+        result = {{}, 0, UINT32_MAX};
+    };
+
+    sampling::Params params0 = sample;
+    if (has_grammar) {
+        params0.flags |= sampling::flag_mask;
+    } else {
+        params0.flags &= ~sampling::flag_mask;
+    }
+    if (!has_seen) {
+        params0.flags &= ~sampling::flag_seen;
+    }
+    std::vector<uint32_t> mask_scratch;
+    if (has_grammar) {
+        mask_scratch.resize(word_count);
+        if (!grammar->fill_mask(grammar->ctx, 0, mask_scratch.data(), word_count)) {
+            rollback_all();
+            return;
+        }
+    }
+    const auto seen0_span = has_seen ? seen0_words : std::span<const uint32_t>{};
+    auto row0_scores = mx::slice(scores, {0, 0}, {1, vocabulary});
+    auto r0 = sampling::rejection_verify_row0(
+        row0_scores, q_probs, draft1, params0,
+        has_grammar ? std::span<const uint32_t>(mask_scratch) : std::span<const uint32_t>{},
+        seen0_span);
+    mx::eval(r0);
+    const auto* r0_words = r0.data<uint32_t>();
+    if (!r0_words[0]) {
+        rollback_all();
+        return;
+    }
+    const uint32_t emitted0 = r0_words[2];
+    const bool accepted = (r0_words[1] != 0u) && !session.stops(emitted0);
+    if (has_grammar && !grammar->advance_token(grammar->ctx, 0, emitted0)) {
+        rollback_all();
+        return;
+    }
+
+    std::vector<uint32_t> seen1_buf;
+    uint32_t emitted1 = emitted0;
+    if (accepted) {
+        sampling::Params params1 = params0;
+        params1.abs_pos = sample.abs_pos + 1u;
+        if (has_grammar && !grammar->fill_mask(grammar->ctx, 1, mask_scratch.data(), word_count)) {
+            rollback_all();
+            return;
+        }
+        std::span<const uint32_t> seen1_span;
+        if (has_seen) {
+            seen1_buf.assign(seen0_words.begin(), seen0_words.end());
+            if ((draft1 >> 5) < seen1_buf.size()) {
+                seen1_buf[draft1 >> 5] |= 1u << (draft1 & 31u);
+            }
+            seen1_span = seen1_buf;
+        }
+        auto row1_scores = mx::slice(scores, {1, 0}, {2, vocabulary});
+        auto r1 = sampling::sample_readout(
+            row1_scores, {&params1, 1},
+            has_grammar ? std::span<const uint32_t>(mask_scratch) : std::span<const uint32_t>{},
+            seen1_span);
+        mx::eval(r1);
+        const auto* r1_words = r1.data<uint32_t>();
+        if (!r1_words[0]) {
+            rollback_all();
+            return;
+        }
+        emitted1 = r1_words[1];
+        if (has_grammar && !grammar->advance_token(grammar->ctx, 1, emitted1)) {
+            rollback_all();
+            return;
+        }
+    }
+
+    if (!accepted) {
+        const int layers = static_cast<int>(model.layers.size());
+        for (int i = 0; i < layers; ++i) {
+            if (row0_marks.attention[i]) {
+                transaction::restore(session.layers[i].attention, *row0_marks.attention[i]);
+            }
+            if (row0_marks.ple[i]) {
+                transaction::restore(session.layers[i].ple, *row0_marks.ple[i]);
+            }
+        }
+    }
+
+    ++head.stats.verify_steps;
+    ++flash_mtp::totals.verify_steps;
+    head.sampled_draft.reset();
+    const int count = accepted ? 2 : 1;
+    if (accepted) {
+        ++head.stats.accepted;
+        ++flash_mtp::totals.accepted;
+        result.tokens[0] = draft1;
+        result.tokens[1] = emitted1;
+    } else {
+        result.tokens[0] = emitted0;
+        result.tokens[1] = emitted0;
+    }
+    for (int k = 2; k < flash_mtp::max_verify_rows; ++k) {
+        result.tokens[k] = result.tokens[count - 1];
+    }
+    result.count = static_cast<uint32_t>(count);
+    head.stats.committed += result.count;
+    flash_mtp::totals.committed += result.count;
+    head.copy.append(std::span<const uint32_t>(ids.data(), static_cast<size_t>(count)));
+    result.draft = UINT32_MAX;
+
+    const int last = count - 1;
+    const uint32_t last_emitted = result.tokens[last];
+    if (session.stops(last_emitted) || result.count + 1u >= max_rows) {
+        if (count == 1) {
+            head.pending = flash_mtp::own_row(trunk.head_rows, 0);
+            head.pending_position = position;
+            head.consumed = false;
+        } else {
+            head.invalidate();
+        }
+        return;
+    }
+
+    if (has_grammar) {
+        const bool ok_mask = grammar->fill_mask(grammar->ctx, count, mask_scratch.data(), word_count);
+        const bool any_allowed = ok_mask && std::any_of(mask_scratch.begin(), mask_scratch.end(),
+                                                        [](uint32_t word) { return word != 0u; });
+        if (!any_allowed) {
+            head.invalidate();
+            return;
+        }
+    }
+
+    sampling::Params params_next = params0;
+    params_next.abs_pos = sample.abs_pos + static_cast<uint64_t>(count);
+    std::vector<uint32_t> seen_next_buf;
+    std::span<const uint32_t> seen_next_span;
+    if (has_seen) {
+        seen_next_buf = (count == 2) ? std::move(seen1_buf)
+                                     : std::vector<uint32_t>(seen0_words.begin(), seen0_words.end());
+        if ((last_emitted >> 5) < seen_next_buf.size()) {
+            seen_next_buf[last_emitted >> 5] |= 1u << (last_emitted & 31u);
+        }
+        seen_next_span = seen_next_buf;
+    }
+
+    const auto head_before = transaction::capture(head.attention);
+    const auto stats_before = head.stats;
+    const auto totals_before = flash_mtp::totals;
+    FlashHeadBuffers buffers;
+    buffers.watch(head.attention);
+    auto fold_hidden = (count == 2) ? trunk.head_rows : flash_mtp::rows(trunk.head_rows, 0, 1);
+    auto draft_scores = flash_mtp_draft_scores(model, head, fold_hidden,
+                                               Array(result.tokens, {count}, mx::uint32));
+    auto drafted = sampling::sample_draft_probs(
+        draft_scores, params_next,
+        has_grammar ? std::span<const uint32_t>(mask_scratch) : std::span<const uint32_t>{},
+        seen_next_span);
+    std::vector<Array> roots{drafted.readout, drafted.q_probs};
+    flash_mtp::retain(roots, head);
+    buffers.wait();
+    mx::eval(std::move(roots));
+    const auto* next_out = drafted.readout.data<uint32_t>();
+    if (!next_out[0]) {
+        transaction::restore(head.attention, head_before);
+        head.stats = stats_before;
+        flash_mtp::totals = totals_before;
+        head.invalidate();
+        return;
+    }
+    const uint32_t next_draft = next_out[1];
+    head.pending = flash_mtp::own_row(trunk.head_rows, last);
+    head.pending_position = position + last;
+    head.consumed = true;
+    head.sampled_draft = flash_mtp::SampledDraft{std::move(drafted.q_probs), next_draft, params_next.abs_pos};
+    result.draft = next_draft;
 }
 
 // One verification lane: a drafted Flash session and its pair [tok0, draft1] at
@@ -12910,6 +13566,63 @@ extern "C" int vf_text_verify_mtp2(void* session, uint32_t tok0, uint32_t draft1
                                    uint32_t plan, float* probabilities, char* error, size_t capacity) noexcept {
     return vf_text_verify_mtp2_constrained(session, tok0, draft1, position, max_rows, step, logits, vocab,
                                            plan, probabilities, nullptr, error, capacity);
+}
+
+extern "C" int vf_text_mtp_draft_sampled(void* session, uint32_t token,
+                                         const vf::sampling::Params* sample,
+                                         const uint32_t* mask, size_t mask_words,
+                                         const uint32_t* seen, size_t seen_words,
+                                         uint32_t* draft, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!sample || !draft) {
+            throw std::invalid_argument("sampled MTP draft requires sample parameters and output pointer");
+        }
+        auto& state = *static_cast<vf::Session*>(session);
+        vf::precision::Scope scope(vf::call_context(&state.model, vf::precision::exact,
+                                                    vf::precision::Phase::decode, nullptr, 0));
+        const std::span<const uint32_t> mask_span{mask, mask ? mask_words : 0};
+        const std::span<const uint32_t> seen_span{seen, seen ? seen_words : 0};
+        if (state.flash_mtp) {
+            *draft = vf::flash_mtp_draft_sampled(state, token, *sample, mask_span, seen_span);
+            return;
+        }
+        if (state.mtp) {
+            *draft = vf::qwen27_mtp_draft_sampled(state, token, *sample, mask_span, seen_span);
+            return;
+        }
+        throw std::invalid_argument("sampled MTP draft is unsupported for this model");
+    });
+}
+
+extern "C" int vf_text_verify_mtp2_sampled(void* session, uint32_t tok0, uint32_t draft1, int32_t position,
+                                           uint32_t max_rows, const vf::sampling::Params* sample,
+                                           const uint32_t* seen0, size_t seen0_words,
+                                           const vf::GreedyGrammarOracle* grammar, uint32_t plan,
+                                           vf::MtpStep* step, char* error, size_t capacity) noexcept {
+    return vf::call(error, capacity, [&] {
+        if (!sample || !step) {
+            throw std::invalid_argument("sampled MTP verification requires sample parameters and output step");
+        }
+        if ((plan & (vf::precision::c_verify_nax_qmv | vf::precision::c_verify_nax_sdpa)) != 0) {
+            throw std::invalid_argument("sampled MTP verification forbids greedy NAX decode flags");
+        }
+        auto& state = *static_cast<vf::Session*>(session);
+        vf::precision::Scope scope(vf::call_context(&state.model, plan,
+                                                    vf::precision::Phase::decode, nullptr, 1));
+        const std::span<const uint32_t> seen_span{seen0, seen0 ? seen0_words : 0};
+        const bool has_grammar = grammar != nullptr && static_cast<bool>(*grammar);
+        if (state.flash_mtp) {
+            vf::verify_flash_mtp2_sampled(state, tok0, draft1, position, max_rows, *sample, seen_span,
+                                          *step, has_grammar ? grammar : nullptr);
+            return;
+        }
+        if (state.mtp) {
+            vf::verify_mtp2_sampled(state, tok0, draft1, position, max_rows, *sample, seen_span,
+                                    *step, has_grammar ? grammar : nullptr);
+            return;
+        }
+        throw std::invalid_argument("sampled MTP verification is unsupported for this model");
+    });
 }
 
 // Width-W Flash MTP verification (`lanes` drafted sessions, W = 1..4), one MtpStep per lane.

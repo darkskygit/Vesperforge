@@ -1748,6 +1748,14 @@ impl TextModel {
         !matches!(self.kind, ModelKind::Bailing | ModelKind::Glm53)
     }
 
+    /// Check whether the model supports lossless rejection-sampling MTP for sampled decode.
+    pub fn supports_sampled_mtp(&self) -> bool {
+        matches!(
+            self.kind,
+            ModelKind::FlashNext | ModelKind::Qwen4Moe35B | ModelKind::Qwen27
+        )
+    }
+
     /// Whether an external DFlash2 draft model is attached.
     pub fn dflash2_loaded(&self) -> bool {
         unsafe { vf_text_model_has_dflash2(self.native.as_ptr()) }
@@ -7857,6 +7865,20 @@ impl TextSession<'_> {
         record_seen_bit_undo(&mut self.seen_output_words, self.model.vocab_size, token_id)
     }
 
+    fn build_seen_with_token(&self, token_id: u32) -> Vec<u32> {
+        let words = self.model.vocab_size.div_ceil(32);
+        let mut seen = if self.seen_output_words.len() == words {
+            self.seen_output_words.clone()
+        } else {
+            vec![0u32; words]
+        };
+        let idx = (token_id as usize) >> 5;
+        if idx < seen.len() {
+            seen[idx] |= 1u32 << (token_id & 31);
+        }
+        seen
+    }
+
     fn undo_seen_output_token(&mut self, undo: SeenUndo) {
         undo_seen_bit(&mut self.seen_output_words, undo);
     }
@@ -8184,6 +8206,138 @@ impl TextSession<'_> {
         let count = step.count as usize;
         if count > 0 {
             *constraint = working;
+            self.consumed += count;
+            self.next_position += count as i32;
+        }
+        self.ready = true;
+        Ok(MtpStep { tokens: step.tokens, count, draft: step.draft })
+    }
+
+    /// Propose a sampled draft token after `token` and cache its normalized draft distribution.
+    pub fn mtp_draft_sampled(
+        &mut self,
+        token: u32,
+        spec: &SamplingSpec,
+        mask: Option<&[u32]>,
+    ) -> Result<u32, TextError> {
+        if !self.model.supports_sampled_mtp() || self.glm_decode_schedule.is_some() {
+            return Err(TextError::other(
+                "sampled MTP drafting is unsupported for this model".into(),
+            ));
+        }
+        if !self.ready {
+            return Err(TextError::other(
+                "prefill is required before a sampled MTP draft".into(),
+            ));
+        }
+        if !spec.temperature.is_finite() || spec.temperature <= 0.0 || !spec.presence_penalty.is_finite() {
+            return Err(TextError::other(
+                "sampled MTP drafting requires finite positive temperature and finite presence penalty".into(),
+            ));
+        }
+        self.check_ids(&[token], self.consumed)?;
+        let abs_pos = self.consumed as u64 + 1;
+        let seen0 = (spec.presence_penalty != 0.0).then(|| self.build_seen_with_token(token));
+        let params = self.sampling_params(spec, abs_pos, mask, seen0.as_deref())?;
+        let (mask_ptr, mask_words) = mask.map_or((std::ptr::null(), 0), |m| (m.as_ptr(), m.len()));
+        let (seen_ptr, seen_words) =
+            seen0.as_deref().map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let mut draft = 0;
+        native_call(|err, cap| unsafe {
+            vf_text_mtp_draft_sampled(
+                self.native.as_ptr(),
+                token,
+                &params,
+                mask_ptr,
+                mask_words,
+                seen_ptr,
+                seen_words,
+                &mut draft,
+                err,
+                cap,
+            )
+        })?;
+        Ok(draft)
+    }
+
+    /// Verify `[token, draft]` with exact rejection sampling under `Plan::EXACT`.
+    /// Updates `seen_output_words` and `constraint` atomically only when `count > 0`.
+    pub fn mtp_verify_sampled(
+        &mut self,
+        token: u32,
+        draft: u32,
+        max_rows: usize,
+        spec: &SamplingSpec,
+        constraint: Option<&mut crate::grammar::Constraint>,
+    ) -> Result<MtpStep, TextError> {
+        if !self.model.supports_sampled_mtp() || self.glm_decode_schedule.is_some() {
+            return Err(TextError::other(
+                "sampled MTP verification is unsupported for this model".into(),
+            ));
+        }
+        if !spec.temperature.is_finite() || spec.temperature <= 0.0 || !spec.presence_penalty.is_finite() {
+            return Err(TextError::other(
+                "sampled MTP verification requires finite positive temperature and finite presence penalty".into(),
+            ));
+        }
+        let plan = self.plain_decode_plan().for_sampled_decode().for_decode();
+        if !plan.is_exact() {
+            return Err(TextError::other(
+                "sampled MTP verification requires an exact precision plan".into(),
+            ));
+        }
+        if !self.ready {
+            return Err(TextError::other(
+                "prefill is required before sampled MTP verification".into(),
+            ));
+        }
+        let rows = self.verify_rows(max_rows)?;
+        self.check_ids(&[token, draft], self.consumed)?;
+        self.probe_kv_growth(self.consumed, self.consumed + 2)?;
+        let abs_pos = self.consumed as u64 + 1;
+        let seen0 = (spec.presence_penalty != 0.0).then(|| self.build_seen_with_token(token));
+        let params = self.validate_sampling_inputs(
+            spec,
+            abs_pos,
+            None,
+            seen0.as_deref().map(<[u32]>::len),
+        )?;
+        let (seen_ptr, seen_words) =
+            seen0.as_deref().map_or((std::ptr::null(), 0), |s| (s.as_ptr(), s.len()));
+        let mut step = NativeMtpStep { tokens: [0; MTP_VERIFY_ROWS], count: 0, draft: 0 };
+        let mut working = constraint.as_deref().cloned();
+        let mut oracle_state = working.as_mut().map(|c| GrammarOracleState { constraint: c });
+        let oracle = oracle_state.as_mut().map(make_grammar_oracle);
+        let oracle_ptr = oracle.as_ref().map_or(std::ptr::null(), |o| o as *const _);
+        self.ready = false;
+        native_call(|err, cap| unsafe {
+            vf_text_verify_mtp2_sampled(
+                self.native.as_ptr(),
+                token,
+                draft,
+                self.next_position,
+                rows as u32,
+                &params,
+                seen_ptr,
+                seen_words,
+                oracle_ptr,
+                plan.bits(),
+                &mut step,
+                err,
+                cap,
+            )
+        })?;
+        let count = step.count as usize;
+        if count > 0 {
+            if spec.presence_penalty != 0.0 {
+                let _ = self.record_seen_output_token_undo(token);
+                if count == 2 {
+                    let _ = self.record_seen_output_token_undo(draft);
+                }
+            }
+            if let (Some(dst), Some(src)) = (constraint, working) {
+                *dst = src;
+            }
             self.consumed += count;
             self.next_position += count as i32;
         }
@@ -10935,6 +11089,33 @@ unsafe extern "C" {
         plan: u32,
         probabilities: *mut f32,
         grammar: *const NativeGreedyGrammarOracle,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_mtp_draft_sampled(
+        session: *mut c_void,
+        token: u32,
+        sample: *const SampleParams,
+        mask: *const u32,
+        mask_words: usize,
+        seen: *const u32,
+        seen_words: usize,
+        draft: *mut u32,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
+    fn vf_text_verify_mtp2_sampled(
+        session: *mut c_void,
+        token: u32,
+        draft: u32,
+        position: i32,
+        max_rows: u32,
+        sample: *const SampleParams,
+        seen0: *const u32,
+        seen0_words: usize,
+        grammar: *const NativeGreedyGrammarOracle,
+        plan: u32,
+        step: *mut NativeMtpStep,
         error: *mut c_char,
         capacity: usize,
     ) -> i32;

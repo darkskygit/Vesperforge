@@ -56,6 +56,11 @@ constexpr uint32_t flag_mask = 1;
 constexpr uint32_t flag_seen = 2;
 constexpr uint32_t top_p_one = 1u << 20;
 constexpr float mass_one = 16777216.0f;
+constexpr uint32_t domain_bonus = 0u;
+constexpr uint32_t domain_draft = 1u;
+constexpr uint32_t domain_accept = 2u;
+constexpr uint32_t domain_residual = 3u;
+constexpr uint32_t no_extra_seen = 0xffffffffu;
 
 inline std::atomic<uint64_t> v2_calls{0};
 
@@ -79,9 +84,10 @@ inline std::array<uint32_t, 4> philox4x32_10(std::array<uint32_t, 4> c, std::arr
     return c;
 }
 
-inline float uniform(uint64_t seed, uint64_t abs_pos, uint32_t vocab_idx) {
+inline float uniform(uint64_t seed, uint64_t abs_pos, uint32_t vocab_idx,
+                     uint32_t domain = domain_bonus) {
     const auto word = philox4x32_10({static_cast<uint32_t>(abs_pos), static_cast<uint32_t>(abs_pos >> 32),
-                                     vocab_idx, 0},
+                                     vocab_idx, domain},
                                     {static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32)})[0];
     return (static_cast<float>(word >> 8) + 0.5f) * (1.0f / mass_one);
 }
@@ -206,6 +212,210 @@ inline std::optional<uint32_t> reference_sample(std::span<const float> logits, c
         }
     });
     return static_cast<uint32_t>(*pick);
+}
+
+// Host FP32 normalized distribution after mask, presence penalty, temperature, top-k and top-p.
+// Returns false on non-finite logits, non-finite parameters, non-positive temperature or empty set.
+inline bool reference_distribution(std::span<const float> logits, const Params& p,
+                                   std::span<const uint32_t> mask_words,
+                                   std::span<const uint32_t> seen_words,
+                                   std::vector<float>& probs,
+                                   uint32_t extra_seen = no_extra_seen) {
+    probs.assign(logits.size(), 0.0f);
+    if (!std::isfinite(p.temperature) || !(p.temperature > 0.0f)) {
+        return false;
+    }
+    const auto mask = (p.flags & flag_mask) ? mask_words : std::span<const uint32_t>{};
+    const size_t words = (logits.size() + 31) / 32;
+    if ((p.flags & flag_mask) && mask_words.size() != words) {
+        return false;
+    }
+    if ((p.flags & flag_seen) && seen_words.size() != words) {
+        return false;
+    }
+    const bool penalty_nonzero = p.presence_penalty != 0.0f;
+    const auto seen = ((p.flags & flag_seen) && penalty_nonzero) ? seen_words : std::span<const uint32_t>{};
+    const bool penalty_active = !seen.empty() || (extra_seen != no_extra_seen && penalty_nonzero);
+    if (penalty_active && !std::isfinite(p.presence_penalty)) {
+        return false;
+    }
+    auto adj = [&](float raw, size_t id) {
+        if (penalty_nonzero && (is_seen(seen, id) || (extra_seen != no_extra_seen && id == extra_seen))) {
+            return raw - p.presence_penalty;
+        }
+        return raw;
+    };
+    std::optional<size_t> best;
+    float z_max = 0.0f;
+    uint64_t count = 0;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        if (!allowed(mask, i)) {
+            continue;
+        }
+        const float raw = logits[i];
+        if (!std::isfinite(raw)) {
+            return false;
+        }
+        const float z = adj(raw, i);
+        if (!std::isfinite(z)) {
+            return false;
+        }
+        ++count;
+        if (!best || z > z_max) {
+            best = i;
+            z_max = z;
+        }
+    }
+    if (!best) {
+        return false;
+    }
+    const float t = p.temperature;
+    struct Cand {
+        size_t id;
+        uint32_t key;
+        uint64_t mass;
+        float z;
+    };
+    std::vector<Cand> cands;
+    for (size_t i = 0; i < logits.size(); ++i) {
+        if (!allowed(mask, i)) {
+            continue;
+        }
+        const float z = adj(logits[i], i);
+        const float scaled = (z - z_max) / t;
+        if (scaled >= -20.5f) {
+            cands.push_back({i, order_key(z), fixed_mass(z, z_max, t), z});
+        }
+    }
+    const uint32_t top = order_key(z_max);
+    uint32_t threshold = 0;
+    if (p.top_k > 0 && p.top_k < count && p.top_k <= cands.size()) {
+        threshold = bisect(0, top, [&](uint32_t key) {
+            uint64_t n = 0;
+            for (const auto& c : cands) {
+                if (c.key >= key) ++n;
+            }
+            return n >= p.top_k;
+        });
+    }
+    if (p.top_p_q20 < top_p_one) {
+        auto mass = [&](uint32_t key) {
+            uint64_t sum = 0;
+            for (const auto& c : cands) {
+                if (c.key >= key) sum += c.mass;
+            }
+            return sum;
+        };
+        const uint64_t target = mass(threshold) * p.top_p_q20;
+        threshold = bisect(threshold, top, [&](uint32_t key) { return mass(key) * top_p_one >= target; });
+    }
+    float sum = 0.0f;
+    float comp = 0.0f;
+    for (const auto& c : cands) {
+        if (c.key < threshold) continue;
+        const float w = std::exp((c.z - z_max) / t);
+        const float next = sum + w;
+        if (std::fabs(sum) >= std::fabs(w)) {
+            comp += (sum - next) + w;
+        } else {
+            comp += (w - next) + sum;
+        }
+        sum = next;
+    }
+    const float norm = sum + comp;
+    if (!(norm > 0.0f) || !std::isfinite(norm)) {
+        return false;
+    }
+    for (const auto& c : cands) {
+        if (c.key < threshold) continue;
+        probs[c.id] = std::exp((c.z - z_max) / t) / norm;
+    }
+    return true;
+}
+
+struct ReferenceRejectionResult {
+    bool ok = false;
+    bool accepted = false;
+    uint32_t token = 0;
+};
+
+// Host FP32 reference for drawing a draft token and normalized draft probabilities q.
+inline std::optional<uint32_t> reference_sample_draft_probs(
+    std::span<const float> logits, const Params& p, std::span<const uint32_t> mask_words,
+    std::span<const uint32_t> seen_words, std::vector<float>& q_probs,
+    uint32_t extra_seen = no_extra_seen) {
+    if (!reference_distribution(logits, p, mask_words, seen_words, q_probs, extra_seen)) {
+        return std::nullopt;
+    }
+    std::optional<size_t> pick;
+    float pick_score = 0.0f;
+    for (size_t i = 0; i < q_probs.size(); ++i) {
+        if (!(q_probs[i] > 0.0f)) continue;
+        const float u = uniform(p.seed, p.abs_pos, static_cast<uint32_t>(i), domain_draft);
+        const float score = std::log(q_probs[i]) - std::log(-std::log(u));
+        if (!pick || score > pick_score) {
+            pick = i;
+            pick_score = score;
+        }
+    }
+    if (!pick) {
+        return std::nullopt;
+    }
+    return static_cast<uint32_t>(*pick);
+}
+
+// Host FP32 reference for exact rejection sampling on row 0 against draft distribution q.
+inline ReferenceRejectionResult reference_rejection_verify_row0(
+    std::span<const float> logits, std::span<const float> q_probs, uint32_t draft_token,
+    const Params& p, std::span<const uint32_t> mask_words,
+    std::span<const uint32_t> seen_words, uint32_t extra_seen = no_extra_seen) {
+    if (q_probs.size() != logits.size()) {
+        return {};
+    }
+    std::vector<float> p_probs;
+    if (!reference_distribution(logits, p, mask_words, seen_words, p_probs, extra_seen)) {
+        return {};
+    }
+    const float p_d = draft_token < p_probs.size() ? p_probs[draft_token] : 0.0f;
+    const float q_d = draft_token < q_probs.size() ? q_probs[draft_token] : 0.0f;
+    if (!std::isfinite(q_d) || q_d < 0.0f) {
+        return {};
+    }
+    const float u_acc = uniform(p.seed, p.abs_pos, 0u, domain_accept);
+    if (q_d > 0.0f && p_d > 0.0f && (p_d >= q_d || u_acc * q_d < p_d)) {
+        return {true, true, draft_token};
+    }
+    std::optional<size_t> res_pick;
+    float res_score = 0.0f;
+    std::optional<size_t> fb_pick;
+    float fb_score = 0.0f;
+    for (size_t i = 0; i < p_probs.size(); ++i) {
+        if (!(p_probs[i] > 0.0f)) continue;
+        const float q_i = q_probs[i];
+        if (!std::isfinite(q_i) || q_i < 0.0f) {
+            return {};
+        }
+        const float u = uniform(p.seed, p.abs_pos, static_cast<uint32_t>(i), domain_residual);
+        const float gumbel = -std::log(-std::log(u));
+        const float res = p_probs[i] - q_i;
+        if (res > 0.0f) {
+            const float score = std::log(res) + gumbel;
+            if (!res_pick || score > res_score) {
+                res_pick = i;
+                res_score = score;
+            }
+        }
+        const float fb = std::log(p_probs[i]) + gumbel;
+        if (!fb_pick || fb > fb_score) {
+            fb_pick = i;
+            fb_score = fb;
+        }
+    }
+    const auto chosen = res_pick ? res_pick : fb_pick;
+    if (!chosen) {
+        return {};
+    }
+    return {true, false, static_cast<uint32_t>(*chosen)};
 }
 
 namespace detail {
@@ -601,7 +811,714 @@ inline void vf_s2_argmax(threadgroup float* fv, threadgroup uint* iv, float v, u
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+
+#pragma clang fp reassociate(off) contract(off)
+template <typename SeenPtr>
+inline float vf_s2_logit_ext(float raw, bool has_seen, SeenPtr seen, size_t sbase, uint col,
+                             float presence_penalty, uint extra_seen, bool penalty_nonzero) {
+    if (penalty_nonzero &&
+        ((has_seen && ((seen[sbase + (col >> 5)] >> (col & 31u)) & 1u) != 0) ||
+         (extra_seen != 0xffffffffu && col == extra_seen))) {
+        return raw - presence_penalty;
+    }
+    return raw;
+}
+
+#pragma clang fp reassociate(off) contract(off)
+inline void vf_s2_neumaier_add(thread float& sum, thread float& comp, float x) {
+    const float t = sum + x;
+    if (metal::fabs(sum) >= metal::fabs(x)) {
+        comp += (sum - t) + x;
+    } else {
+        comp += (x - t) + sum;
+    }
+    sum = t;
+}
+
+#pragma clang fp reassociate(off) contract(off)
+inline float vf_s2_neumaier_sum_f(threadgroup float* sf, threadgroup float* cf,
+                                  float sum, float comp, uint tid) {
+    for (ushort offset = 16; offset > 0; offset >>= 1) {
+        const float os = simd_shuffle_down(sum, offset);
+        const float oc = simd_shuffle_down(comp, offset);
+        vf_s2_neumaier_add(sum, comp, os);
+        comp += oc;
+    }
+    const uint sg = tid >> 5;
+    const uint sgl = tid & 31u;
+    if (sgl == 0) {
+        sf[sg] = sum;
+        cf[sg] = comp;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float s = (sgl < VF_S2_SGS) ? sf[sgl] : 0.0f;
+        float c = (sgl < VF_S2_SGS) ? cf[sgl] : 0.0f;
+        for (ushort offset = 16; offset > 0; offset >>= 1) {
+            const float os = simd_shuffle_down(s, offset);
+            const float oc = simd_shuffle_down(c, offset);
+            vf_s2_neumaier_add(s, c, os);
+            c += oc;
+        }
+        if (sgl == 0) {
+            sf[0] = s + c;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float r = sf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return r;
+}
 )metal";
+}
+
+inline const char* draft_probs_kernel_source() {
+    return R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sgl = thread_index_in_simdgroup;
+    const uint seed_lo = params[0];
+    const uint seed_hi = params[1];
+    const uint pos_lo = params[2];
+    const uint pos_hi = params[3];
+    const float temp = as_type<float>(params[4]);
+    const uint p20 = params[5];
+    const uint top_k = params[6];
+    const uint flags = params[7];
+    const float presence_penalty = as_type<float>(params[8]);
+    const uint extra = extra_seen[0];
+    const bool has_mask = (flags & 1u) != 0;
+    const bool penalty_nonzero = (as_type<uint>(presence_penalty) & 0x7fffffffu) != 0u;
+    const bool has_seen = (flags & 2u) != 0 && penalty_nonzero;
+    const bool penalty_active = has_seen || (extra != 0xffffffffu && penalty_nonzero);
+    const bool temp_bad = (as_type<uint>(temp) & 0x7f800000u) == 0x7f800000u || !(temp > 0.0f);
+
+    threadgroup float tf[VF_S2_SGS];
+    threadgroup float tc[VF_S2_SGS];
+    threadgroup uint tu[VF_S2_SGS];
+    threadgroup ulong tl[VF_S2_SGS];
+
+    float m = 0.0f;
+    uint best = 0xffffffffu;
+    uint n = 0;
+    uint bad = (temp_bad || (penalty_active && (as_type<uint>(presence_penalty) & 0x7f800000u) == 0x7f800000u))
+        ? 1u : 0u;
+    if constexpr ((V & 3) == 0 && V >= 8) {
+        using Packed4 = typename vf_packed4<T>::type;
+        const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp);
+        const uint n4 = uint(V / 4);
+        for (uint c4 = tid; c4 < n4; c4 += VF_S2_TPG) {
+            const Packed4 rv = inp4[c4];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = c4 * 4u + j;
+                q_probs[col] = 0.0f;
+                if (has_mask && ((mask[col >> 5] >> (col & 31u)) & 1u) == 0) {
+                    continue;
+                }
+                const float raw = float(rv[j]);
+                if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1;
+                    continue;
+                }
+                const float z = vf_s2_logit_ext(raw, has_seen, seen, 0ul, col,
+                                                presence_penalty, extra, penalty_nonzero);
+                if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1;
+                    continue;
+                }
+                n += 1;
+                if (best == 0xffffffffu || z > m) {
+                    m = z;
+                    best = col;
+                }
+            }
+        }
+    } else {
+        for (uint col = tid; col < uint(V); col += VF_S2_TPG) {
+            q_probs[col] = 0.0f;
+            if (has_mask && ((mask[col >> 5] >> (col & 31u)) & 1u) == 0) {
+                continue;
+            }
+            const float raw = float(inp[col]);
+            if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1;
+                continue;
+            }
+            const float z = vf_s2_logit_ext(raw, has_seen, seen, 0ul, col,
+                                            presence_penalty, extra, penalty_nonzero);
+            if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1;
+                continue;
+            }
+            n += 1;
+            if (best == 0xffffffffu || z > m) {
+                m = z;
+                best = col;
+            }
+        }
+    }
+    vf_s2_argmax(tf, tu, m, best, tid);
+    const float zmax = tf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total_n = vf_s2_sum_u(tu, n, tid);
+    const uint total_bad = vf_s2_sum_u(tu, bad, tid);
+    if (total_bad != 0 || total_n == 0) {
+        if (tid == 0) {
+            out[0] = 0u;
+            out[1] = 0u;
+        }
+        return;
+    }
+
+    threadgroup atomic_uint cand_count;
+    if (tid == 0) {
+        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr ((V & 3) == 0 && V >= 8) {
+        using Packed4 = typename vf_packed4<T>::type;
+        const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp);
+        const uint n4 = uint(V / 4);
+        for (uint blk = 0; blk < n4; blk += VF_S2_TPG) {
+            const uint c4 = blk + tid;
+            const bool active = c4 < n4;
+            Packed4 rv = Packed4(0);
+            if (active) {
+                rv = inp4[c4];
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = c4 * 4u + j;
+                bool keep = false;
+                uint key = 0u;
+                uint mass = 0u;
+                if (active) {
+                    const bool ok_mask = !has_mask || ((mask[col >> 5] >> (col & 31u)) & 1u) != 0;
+                    if (ok_mask) {
+                        const float z = vf_s2_logit_ext(float(rv[j]), has_seen, seen, 0ul, col,
+                                                        presence_penalty, extra, penalty_nonzero);
+                        const float scaled = metal::precise::divide(z - zmax, temp);
+                        if (scaled >= -20.5f) {
+                            keep = true;
+                            key = vf_s2_key(z);
+                            mass = uint(metal::precise::exp(scaled) * 16777216.0f + 0.5f);
+                        }
+                    }
+                }
+                const uint mask32 = uint(static_cast<uint64_t>(simd_ballot(keep)) & 0xffffffffull);
+                const uint sg_cnt = popcount(mask32);
+                uint sg_base = 0u;
+                if (sgl == 0 && sg_cnt > 0u) {
+                    sg_base = atomic_fetch_add_explicit(&cand_count, sg_cnt, memory_order_relaxed);
+                }
+                sg_base = simd_broadcast_first(sg_base);
+                if (keep) {
+                    const uint rank = popcount(mask32 & ((1u << sgl) - 1u));
+                    const size_t dst = size_t(sg_base + rank) * 3ul;
+                    cand[dst] = col;
+                    cand[dst + 1ul] = key;
+                    cand[dst + 2ul] = mass;
+                }
+            }
+        }
+    } else {
+        for (uint blk = 0; blk < uint(V); blk += VF_S2_TPG) {
+            const uint col = blk + tid;
+            bool keep = false;
+            uint key = 0u;
+            uint mass = 0u;
+            if (col < uint(V)) {
+                const bool ok_mask = !has_mask || ((mask[col >> 5] >> (col & 31u)) & 1u) != 0;
+                if (ok_mask) {
+                    const float z = vf_s2_logit_ext(float(inp[col]), has_seen, seen, 0ul, col,
+                                                    presence_penalty, extra, penalty_nonzero);
+                    const float scaled = metal::precise::divide(z - zmax, temp);
+                    if (scaled >= -20.5f) {
+                        keep = true;
+                        key = vf_s2_key(z);
+                        mass = uint(metal::precise::exp(scaled) * 16777216.0f + 0.5f);
+                    }
+                }
+            }
+            const uint mask32 = uint(static_cast<uint64_t>(simd_ballot(keep)) & 0xffffffffull);
+            const uint sg_cnt = popcount(mask32);
+            uint sg_base = 0u;
+            if (sgl == 0 && sg_cnt > 0u) {
+                sg_base = atomic_fetch_add_explicit(&cand_count, sg_cnt, memory_order_relaxed);
+            }
+            sg_base = simd_broadcast_first(sg_base);
+            if (keep) {
+                const uint rank = popcount(mask32 & ((1u << sgl) - 1u));
+                const size_t dst = size_t(sg_base + rank) * 3ul;
+                cand[dst] = col;
+                cand[dst + 1ul] = key;
+                cand[dst + 2ul] = mass;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    const uint nc = atomic_load_explicit(&cand_count, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint top = vf_s2_key(zmax);
+    uint thr = 0;
+    if (top_k > 0 && top_k < total_n && top_k <= nc) {
+        uint lo = 0;
+        uint hi = top;
+        while (lo < hi) {
+            const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
+            uint c = 0;
+            for (uint i = tid; i < nc; i += VF_S2_TPG) {
+                c += uint(cand[size_t(i) * 3ul + 1ul] >= mid);
+            }
+            if (vf_s2_sum_u(tu, c, tid) >= top_k) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        thr = lo;
+    }
+    if (p20 < 1048576u) {
+        ulong own = 0;
+        for (uint i = tid; i < nc; i += VF_S2_TPG) {
+            const size_t off = size_t(i) * 3ul;
+            if (cand[off + 1ul] >= thr) {
+                own += ulong(cand[off + 2ul]);
+            }
+        }
+        const ulong target = vf_s2_sum_l(tl, own, tid) * ulong(p20);
+        uint lo = thr;
+        uint hi = top;
+        while (lo < hi) {
+            const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
+            ulong mass = 0;
+            for (uint i = tid; i < nc; i += VF_S2_TPG) {
+                const size_t off = size_t(i) * 3ul;
+                if (cand[off + 1ul] >= mid) {
+                    mass += ulong(cand[off + 2ul]);
+                }
+            }
+            if (vf_s2_sum_l(tl, mass, tid) * 1048576ul >= target) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        thr = lo;
+    }
+
+    float sum = 0.0f;
+    float comp = 0.0f;
+    float bs = 0.0f;
+    uint bi = 0xffffffffu;
+    for (uint i = tid; i < nc; i += VF_S2_TPG) {
+        const size_t off = size_t(i) * 3ul;
+        if (cand[off + 1ul] < thr) {
+            continue;
+        }
+        const uint col = cand[off];
+        const float z = vf_s2_logit_ext(float(inp[col]), has_seen, seen, 0ul, col,
+                                        presence_penalty, extra, penalty_nonzero);
+        const float scaled = metal::precise::divide(z - zmax, temp);
+        const float w = metal::precise::exp(scaled);
+        vf_s2_neumaier_add(sum, comp, w);
+        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, 1u, seed_lo, seed_hi);
+        const float u = (float(word >> 8) + 0.5f) * (1.0f / 16777216.0f);
+        const float score = scaled - metal::precise::log(-metal::precise::log(u));
+        if (bi == 0xffffffffu || score > bs || (score == bs && col < bi)) {
+            bs = score;
+            bi = col;
+        }
+    }
+    const float norm = vf_s2_neumaier_sum_f(tf, tc, sum, comp, tid);
+    vf_s2_argmax(tf, tu, bs, bi, tid);
+    const uint pick = tu[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!(norm > 0.0f) || (as_type<uint>(norm) & 0x7f800000u) == 0x7f800000u || pick == 0xffffffffu) {
+        if (tid == 0) {
+            out[0] = 0u;
+            out[1] = 0u;
+        }
+        return;
+    }
+    for (uint i = tid; i < nc; i += VF_S2_TPG) {
+        const size_t off = size_t(i) * 3ul;
+        if (cand[off + 1ul] < thr) {
+            continue;
+        }
+        const uint col = cand[off];
+        const float z = vf_s2_logit_ext(float(inp[col]), has_seen, seen, 0ul, col,
+                                        presence_penalty, extra, penalty_nonzero);
+        const float scaled = metal::precise::divide(z - zmax, temp);
+        q_probs[col] = metal::precise::divide(metal::precise::exp(scaled), norm);
+    }
+    if (tid == 0) {
+        out[0] = 1u;
+        out[1] = pick;
+    }
+    )metal";
+}
+
+inline const char* rejection_verify_kernel_source() {
+    return R"metal(
+    #pragma clang fp reassociate(off) contract(off)
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sgl = thread_index_in_simdgroup;
+    const uint seed_lo = params[0];
+    const uint seed_hi = params[1];
+    const uint pos_lo = params[2];
+    const uint pos_hi = params[3];
+    const float temp = as_type<float>(params[4]);
+    const uint p20 = params[5];
+    const uint top_k = params[6];
+    const uint flags = params[7];
+    const float presence_penalty = as_type<float>(params[8]);
+    const uint draft_tok = meta[0];
+    const uint extra = meta[1];
+    const bool has_mask = (flags & 1u) != 0;
+    const bool penalty_nonzero = (as_type<uint>(presence_penalty) & 0x7fffffffu) != 0u;
+    const bool has_seen = (flags & 2u) != 0 && penalty_nonzero;
+    const bool penalty_active = has_seen || (extra != 0xffffffffu && penalty_nonzero);
+    const bool temp_bad = (as_type<uint>(temp) & 0x7f800000u) == 0x7f800000u || !(temp > 0.0f);
+
+    threadgroup float tf[VF_S2_SGS];
+    threadgroup float tc[VF_S2_SGS];
+    threadgroup uint tu[VF_S2_SGS];
+    threadgroup ulong tl[VF_S2_SGS];
+
+    float m = 0.0f;
+    uint best = 0xffffffffu;
+    uint n = 0;
+    uint bad = (temp_bad || (penalty_active && (as_type<uint>(presence_penalty) & 0x7f800000u) == 0x7f800000u))
+        ? 1u : 0u;
+    if constexpr ((V & 3) == 0 && V >= 8) {
+        using Packed4 = typename vf_packed4<T>::type;
+        const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp);
+        const uint n4 = uint(V / 4);
+        for (uint c4 = tid; c4 < n4; c4 += VF_S2_TPG) {
+            const Packed4 rv = inp4[c4];
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = c4 * 4u + j;
+                if (has_mask && ((mask[col >> 5] >> (col & 31u)) & 1u) == 0) {
+                    continue;
+                }
+                const float raw = float(rv[j]);
+                if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1;
+                    continue;
+                }
+                const float z = vf_s2_logit_ext(raw, has_seen, seen, 0ul, col,
+                                                presence_penalty, extra, penalty_nonzero);
+                if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
+                    bad = 1;
+                    continue;
+                }
+                n += 1;
+                if (best == 0xffffffffu || z > m) {
+                    m = z;
+                    best = col;
+                }
+            }
+        }
+    } else {
+        for (uint col = tid; col < uint(V); col += VF_S2_TPG) {
+            if (has_mask && ((mask[col >> 5] >> (col & 31u)) & 1u) == 0) {
+                continue;
+            }
+            const float raw = float(inp[col]);
+            if ((as_type<uint>(raw) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1;
+                continue;
+            }
+            const float z = vf_s2_logit_ext(raw, has_seen, seen, 0ul, col,
+                                            presence_penalty, extra, penalty_nonzero);
+            if ((as_type<uint>(z) & 0x7f800000u) == 0x7f800000u) {
+                bad = 1;
+                continue;
+            }
+            n += 1;
+            if (best == 0xffffffffu || z > m) {
+                m = z;
+                best = col;
+            }
+        }
+    }
+    vf_s2_argmax(tf, tu, m, best, tid);
+    const float zmax = tf[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total_n = vf_s2_sum_u(tu, n, tid);
+    const uint total_bad = vf_s2_sum_u(tu, bad, tid);
+    if (total_bad != 0 || total_n == 0) {
+        if (tid == 0) {
+            out[0] = 0u;
+            out[1] = 0u;
+            out[2] = 0u;
+        }
+        return;
+    }
+
+    threadgroup atomic_uint cand_count;
+    if (tid == 0) {
+        atomic_store_explicit(&cand_count, 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr ((V & 3) == 0 && V >= 8) {
+        using Packed4 = typename vf_packed4<T>::type;
+        const device Packed4* inp4 = reinterpret_cast<const device Packed4*>(inp);
+        const uint n4 = uint(V / 4);
+        for (uint blk = 0; blk < n4; blk += VF_S2_TPG) {
+            const uint c4 = blk + tid;
+            const bool active = c4 < n4;
+            Packed4 rv = Packed4(0);
+            if (active) {
+                rv = inp4[c4];
+            }
+            #pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint col = c4 * 4u + j;
+                bool keep = false;
+                uint key = 0u;
+                uint mass = 0u;
+                if (active) {
+                    const bool ok_mask = !has_mask || ((mask[col >> 5] >> (col & 31u)) & 1u) != 0;
+                    if (ok_mask) {
+                        const float z = vf_s2_logit_ext(float(rv[j]), has_seen, seen, 0ul, col,
+                                                        presence_penalty, extra, penalty_nonzero);
+                        const float scaled = metal::precise::divide(z - zmax, temp);
+                        if (scaled >= -20.5f) {
+                            keep = true;
+                            key = vf_s2_key(z);
+                            mass = uint(metal::precise::exp(scaled) * 16777216.0f + 0.5f);
+                        }
+                    }
+                }
+                const uint mask32 = uint(static_cast<uint64_t>(simd_ballot(keep)) & 0xffffffffull);
+                const uint sg_cnt = popcount(mask32);
+                uint sg_base = 0u;
+                if (sgl == 0 && sg_cnt > 0u) {
+                    sg_base = atomic_fetch_add_explicit(&cand_count, sg_cnt, memory_order_relaxed);
+                }
+                sg_base = simd_broadcast_first(sg_base);
+                if (keep) {
+                    const uint rank = popcount(mask32 & ((1u << sgl) - 1u));
+                    const size_t dst = size_t(sg_base + rank) * 3ul;
+                    cand[dst] = col;
+                    cand[dst + 1ul] = key;
+                    cand[dst + 2ul] = mass;
+                }
+            }
+        }
+    } else {
+        for (uint blk = 0; blk < uint(V); blk += VF_S2_TPG) {
+            const uint col = blk + tid;
+            bool keep = false;
+            uint key = 0u;
+            uint mass = 0u;
+            if (col < uint(V)) {
+                const bool ok_mask = !has_mask || ((mask[col >> 5] >> (col & 31u)) & 1u) != 0;
+                if (ok_mask) {
+                    const float z = vf_s2_logit_ext(float(inp[col]), has_seen, seen, 0ul, col,
+                                                    presence_penalty, extra, penalty_nonzero);
+                    const float scaled = metal::precise::divide(z - zmax, temp);
+                    if (scaled >= -20.5f) {
+                        keep = true;
+                        key = vf_s2_key(z);
+                        mass = uint(metal::precise::exp(scaled) * 16777216.0f + 0.5f);
+                    }
+                }
+            }
+            const uint mask32 = uint(static_cast<uint64_t>(simd_ballot(keep)) & 0xffffffffull);
+            const uint sg_cnt = popcount(mask32);
+            uint sg_base = 0u;
+            if (sgl == 0 && sg_cnt > 0u) {
+                sg_base = atomic_fetch_add_explicit(&cand_count, sg_cnt, memory_order_relaxed);
+            }
+            sg_base = simd_broadcast_first(sg_base);
+            if (keep) {
+                const uint rank = popcount(mask32 & ((1u << sgl) - 1u));
+                const size_t dst = size_t(sg_base + rank) * 3ul;
+                cand[dst] = col;
+                cand[dst + 1ul] = key;
+                cand[dst + 2ul] = mass;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    const uint nc = atomic_load_explicit(&cand_count, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint top = vf_s2_key(zmax);
+    uint thr = 0;
+    if (top_k > 0 && top_k < total_n && top_k <= nc) {
+        uint lo = 0;
+        uint hi = top;
+        while (lo < hi) {
+            const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
+            uint c = 0;
+            for (uint i = tid; i < nc; i += VF_S2_TPG) {
+                c += uint(cand[size_t(i) * 3ul + 1ul] >= mid);
+            }
+            if (vf_s2_sum_u(tu, c, tid) >= top_k) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        thr = lo;
+    }
+    if (p20 < 1048576u) {
+        ulong own = 0;
+        for (uint i = tid; i < nc; i += VF_S2_TPG) {
+            const size_t off = size_t(i) * 3ul;
+            if (cand[off + 1ul] >= thr) {
+                own += ulong(cand[off + 2ul]);
+            }
+        }
+        const ulong target = vf_s2_sum_l(tl, own, tid) * ulong(p20);
+        uint lo = thr;
+        uint hi = top;
+        while (lo < hi) {
+            const uint mid = lo + uint((ulong(hi - lo) + 1ul) >> 1);
+            ulong mass = 0;
+            for (uint i = tid; i < nc; i += VF_S2_TPG) {
+                const size_t off = size_t(i) * 3ul;
+                if (cand[off + 1ul] >= mid) {
+                    mass += ulong(cand[off + 2ul]);
+                }
+            }
+            if (vf_s2_sum_l(tl, mass, tid) * 1048576ul >= target) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        thr = lo;
+    }
+
+    threadgroup float tg_w_draft;
+    if (tid == 0) {
+        tg_w_draft = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    float comp = 0.0f;
+    for (uint i = tid; i < nc; i += VF_S2_TPG) {
+        const size_t off = size_t(i) * 3ul;
+        if (cand[off + 1ul] < thr) {
+            continue;
+        }
+        const uint col = cand[off];
+        const float z = vf_s2_logit_ext(float(inp[col]), has_seen, seen, 0ul, col,
+                                        presence_penalty, extra, penalty_nonzero);
+        const float scaled = metal::precise::divide(z - zmax, temp);
+        const float w = metal::precise::exp(scaled);
+        vf_s2_neumaier_add(sum, comp, w);
+        if (col == draft_tok) {
+            tg_w_draft = w;
+        }
+    }
+    const float norm = vf_s2_neumaier_sum_f(tf, tc, sum, comp, tid);
+    if (!(norm > 0.0f) || (as_type<uint>(norm) & 0x7f800000u) == 0x7f800000u) {
+        if (tid == 0) {
+            out[0] = 0u;
+            out[1] = 0u;
+            out[2] = 0u;
+        }
+        return;
+    }
+    const float p_d = (tg_w_draft > 0.0f) ? metal::precise::divide(tg_w_draft, norm) : 0.0f;
+    const float q_d = (draft_tok < uint(V)) ? q_probs[draft_tok] : 0.0f;
+    if ((as_type<uint>(q_d) & 0x7f800000u) == 0x7f800000u || q_d < 0.0f) {
+        if (tid == 0) {
+            out[0] = 0u;
+            out[1] = 0u;
+            out[2] = 0u;
+        }
+        return;
+    }
+    const uint acc_word = vf_s2_philox0(pos_lo, pos_hi, 0u, 2u, seed_lo, seed_hi);
+    const float u_acc = (float(acc_word >> 8) + 0.5f) * (1.0f / 16777216.0f);
+    const bool accepted = (q_d > 0.0f) && (p_d > 0.0f) &&
+                          ((p_d >= q_d) || (u_acc * q_d < p_d));
+    if (accepted) {
+        if (tid == 0) {
+            out[0] = 1u;
+            out[1] = 1u;
+            out[2] = draft_tok;
+        }
+        return;
+    }
+
+    float res_bs = 0.0f;
+    uint res_bi = 0xffffffffu;
+    float fb_bs = 0.0f;
+    uint fb_bi = 0xffffffffu;
+    uint q_bad = 0u;
+    for (uint i = tid; i < nc; i += VF_S2_TPG) {
+        const size_t off = size_t(i) * 3ul;
+        if (cand[off + 1ul] < thr) {
+            continue;
+        }
+        const uint col = cand[off];
+        const float z = vf_s2_logit_ext(float(inp[col]), has_seen, seen, 0ul, col,
+                                        presence_penalty, extra, penalty_nonzero);
+        const float scaled = metal::precise::divide(z - zmax, temp);
+        const float p_i = metal::precise::divide(metal::precise::exp(scaled), norm);
+        const float q_i = q_probs[col];
+        if ((as_type<uint>(q_i) & 0x7f800000u) == 0x7f800000u || q_i < 0.0f) {
+            q_bad = 1u;
+            continue;
+        }
+        const uint word = vf_s2_philox0(pos_lo, pos_hi, col, 3u, seed_lo, seed_hi);
+        const float u = (float(word >> 8) + 0.5f) * (1.0f / 16777216.0f);
+        const float gumbel = -metal::precise::log(-metal::precise::log(u));
+        const float res = p_i - q_i;
+        if (res > 0.0f) {
+            const float r_score = metal::precise::log(res) + gumbel;
+            if (res_bi == 0xffffffffu || r_score > res_bs || (r_score == res_bs && col < res_bi)) {
+                res_bs = r_score;
+                res_bi = col;
+            }
+        }
+        if (p_i > 0.0f) {
+            const float fb_score = metal::precise::log(p_i) + gumbel;
+            if (fb_bi == 0xffffffffu || fb_score > fb_bs || (fb_score == fb_bs && col < fb_bi)) {
+                fb_bs = fb_score;
+                fb_bi = col;
+            }
+        }
+    }
+    const uint total_q_bad = vf_s2_sum_u(tu, q_bad, tid);
+    if (total_q_bad != 0u) {
+        if (tid == 0) {
+            out[0] = 0u;
+            out[1] = 0u;
+            out[2] = 0u;
+        }
+        return;
+    }
+    vf_s2_argmax(tf, tu, res_bs, res_bi, tid);
+    uint pick = tu[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (pick == 0xffffffffu) {
+        vf_s2_argmax(tf, tu, fb_bs, fb_bi, tid);
+        pick = tu[0];
+    }
+    if (tid == 0) {
+        if (pick == 0xffffffffu) {
+            out[0] = 0u;
+            out[1] = 0u;
+            out[2] = 0u;
+        } else {
+            out[0] = 1u;
+            out[1] = 0u;
+            out[2] = pick;
+        }
+    }
+    )metal";
 }
 
 inline const char* kernel_v2_source() {
@@ -1001,5 +1918,139 @@ inline uint32_t read_sampled(const mlx::core::array& scores, const Params& param
                                                             : "non-finite text logits");
     }
     return words[1];
+}
+
+struct SampleDraftResult {
+    mlx::core::array readout;  // [1, 2] uint32 {ok, draft_token}
+    mlx::core::array q_probs;  // [V] float32 normalized draft distribution
+};
+
+// Draw a sampled draft token from `scores` ([1, V] or [V]) using domain_draft and return
+// both the [1, 2] uint32 readout and the normalized FP32 draft probability vector q_probs.
+inline SampleDraftResult sample_draft_probs(const mlx::core::array& scores, const Params& params,
+                                            std::span<const uint32_t> mask_words = {},
+                                            std::span<const uint32_t> seen_words = {},
+                                            uint32_t extra_seen = no_extra_seen) {
+    namespace mx = mlx::core;
+    const int vocab = scores.shape(-1);
+    const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
+    if (lanes != 1 || vocab < 1) {
+        throw std::invalid_argument("sampled draft readout requires a single vocabulary row");
+    }
+    const int words = (vocab + 31) / 32;
+    const bool has_mask = (params.flags & flag_mask) != 0;
+    if (has_mask && mask_words.size() != static_cast<size_t>(words)) {
+        throw std::invalid_argument("sampling mask has the wrong number of words");
+    }
+    const bool has_seen = (params.flags & flag_seen) != 0;
+    if (has_seen && seen_words.size() != static_cast<size_t>(words)) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
+    const bool device = mx::default_device() == mx::Device::gpu &&
+        (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 || scores.dtype() == mx::float16);
+    if (!device) {
+        auto host = mx::astype(mx::reshape(scores, {vocab}), mx::float32);
+        mx::eval(host);
+        std::vector<float> q_probs;
+        const auto token = reference_sample_draft_probs(
+            {host.data<float>(), static_cast<size_t>(vocab)}, params,
+            has_mask ? mask_words : std::span<const uint32_t>{},
+            has_seen ? seen_words : std::span<const uint32_t>{}, q_probs, extra_seen);
+        const uint32_t out_words[2] = {token ? 1u : 0u, token.value_or(0u)};
+        return {mx::array(out_words, {1, 2}, mx::uint32),
+                mx::array(q_probs.data(), {vocab}, mx::float32)};
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_sampling_draft_probs", {"inp", "mask", "seen", "params", "extra_seen"},
+        {"out", "q_probs", "cand"}, detail::draft_probs_kernel_source(), detail::kernel_v2_header());
+    auto flat = mx::reshape(scores, {1, vocab});
+    if (!flat.flags().row_contiguous) {
+        flat = mx::contiguous(flat);
+    }
+    uint32_t param_words[10];
+    std::memcpy(param_words, &params, sizeof(Params));
+    const int mask_width = has_mask ? words : 1;
+    const int seen_width = has_seen ? words : 1;
+    auto mask = has_mask ? mx::array(mask_words.data(), {1, words}, mx::uint32)
+                         : mx::zeros({1, 1}, mx::uint32);
+    auto seen = has_seen ? mx::array(seen_words.data(), {1, words}, mx::uint32)
+                         : mx::zeros({1, 1}, mx::uint32);
+    auto param_arr = mx::array(param_words, {1, 10}, mx::uint32);
+    auto extra_arr = mx::array(&extra_seen, {1}, mx::uint32);
+    auto outputs = kernel({flat, mask, seen, param_arr, extra_arr},
+                          {{1, 2}, {vocab}, {vocab, 3}},
+                          {mx::uint32, mx::float32, mx::uint32},
+                          {detail::threads_v2, 1, 1}, {detail::threads_v2, 1, 1},
+                          {{"T", flat.dtype()}, {"V", vocab}, {"W", mask_width}, {"SW", seen_width}},
+                          std::nullopt, false, {});
+    return {std::move(outputs[0]), std::move(outputs[1])};
+}
+
+// Verify row 0 logits against cached draft distribution `q_probs` ([V] FP32) and `draft_token`.
+// Returns [1, 3] uint32 {ok, accepted, token}.
+inline mlx::core::array rejection_verify_row0(const mlx::core::array& scores,
+                                              const mlx::core::array& q_probs,
+                                              uint32_t draft_token, const Params& params,
+                                              std::span<const uint32_t> mask_words = {},
+                                              std::span<const uint32_t> seen_words = {},
+                                              uint32_t extra_seen = no_extra_seen) {
+    namespace mx = mlx::core;
+    const int vocab = scores.shape(-1);
+    const int lanes = vocab > 0 ? static_cast<int>(scores.size()) / vocab : 0;
+    if (lanes != 1 || vocab < 1) {
+        throw std::invalid_argument("rejection verification requires a single vocabulary row");
+    }
+    if (q_probs.ndim() != 1 || q_probs.shape(0) != vocab || q_probs.dtype() != mx::float32) {
+        throw std::invalid_argument("rejection verification requires [V] float32 draft probabilities");
+    }
+    const int words = (vocab + 31) / 32;
+    const bool has_mask = (params.flags & flag_mask) != 0;
+    if (has_mask && mask_words.size() != static_cast<size_t>(words)) {
+        throw std::invalid_argument("sampling mask has the wrong number of words");
+    }
+    const bool has_seen = (params.flags & flag_seen) != 0;
+    if (has_seen && seen_words.size() != static_cast<size_t>(words)) {
+        throw std::invalid_argument("sampling seen bitmap has the wrong number of words");
+    }
+    const bool device = mx::default_device() == mx::Device::gpu &&
+        (scores.dtype() == mx::float32 || scores.dtype() == mx::bfloat16 || scores.dtype() == mx::float16);
+    if (!device) {
+        auto host_scores = mx::astype(mx::reshape(scores, {vocab}), mx::float32);
+        auto host_q = mx::contiguous(q_probs);
+        mx::eval(host_scores, host_q);
+        const auto res = reference_rejection_verify_row0(
+            {host_scores.data<float>(), static_cast<size_t>(vocab)},
+            {host_q.data<float>(), static_cast<size_t>(vocab)},
+            draft_token, params,
+            has_mask ? mask_words : std::span<const uint32_t>{},
+            has_seen ? seen_words : std::span<const uint32_t>{}, extra_seen);
+        const uint32_t out_words[3] = {res.ok ? 1u : 0u, res.accepted ? 1u : 0u, res.token};
+        return mx::array(out_words, {1, 3}, mx::uint32);
+    }
+    static const auto kernel = vf::metal_kernel(
+        "vf_sampling_rejection_verify_row0",
+        {"inp", "q_probs", "mask", "seen", "params", "meta"},
+        {"out", "cand"}, detail::rejection_verify_kernel_source(), detail::kernel_v2_header());
+    auto flat = mx::reshape(scores, {1, vocab});
+    if (!flat.flags().row_contiguous) {
+        flat = mx::contiguous(flat);
+    }
+    auto q_flat = q_probs.flags().row_contiguous ? q_probs : mx::contiguous(q_probs);
+    uint32_t param_words[10];
+    std::memcpy(param_words, &params, sizeof(Params));
+    const uint32_t meta_words[2] = {draft_token, extra_seen};
+    const int mask_width = has_mask ? words : 1;
+    const int seen_width = has_seen ? words : 1;
+    auto mask = has_mask ? mx::array(mask_words.data(), {1, words}, mx::uint32)
+                         : mx::zeros({1, 1}, mx::uint32);
+    auto seen = has_seen ? mx::array(seen_words.data(), {1, words}, mx::uint32)
+                         : mx::zeros({1, 1}, mx::uint32);
+    auto param_arr = mx::array(param_words, {1, 10}, mx::uint32);
+    auto meta_arr = mx::array(meta_words, {2}, mx::uint32);
+    return kernel({flat, q_flat, mask, seen, param_arr, meta_arr},
+                  {{1, 3}, {vocab, 3}}, {mx::uint32, mx::uint32},
+                  {detail::threads_v2, 1, 1}, {detail::threads_v2, 1, 1},
+                  {{"T", flat.dtype()}, {"V", vocab}, {"W", mask_width}, {"SW", seen_width}},
+                  std::nullopt, false, {})[0];
 }
 } // namespace vf::sampling

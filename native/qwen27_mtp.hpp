@@ -225,6 +225,12 @@ inline Array shortlist_argmax(const Array& prefix, const Array& tail) {
     return mx::reshape(shortlist_argmax_rows(prefix, tail), {});
 }
 
+struct SampledDraft {
+    Array q_probs;
+    uint32_t token = 0;
+    uint64_t abs_pos = 0;
+};
+
 struct State {
     Options options;
     qwen35::Cache kv;              // Only keys, values and length are used.
@@ -233,12 +239,14 @@ struct State {
     int32_t pending_position = 0;
     bool consumed = false;         // `pending` is already folded with its successor token.
     bool valid = true;             // False once the trunk advanced outside the MTP timeline.
+    std::optional<SampledDraft> sampled_draft;
     Stats stats;
 
     void invalidate() {
         valid = false;
         pending.reset();
         shortlist = {};
+        sampled_draft.reset();
     }
 };
 
@@ -1049,6 +1057,21 @@ inline Array draft(const Weights& weights, const Layout& layout,
     state.stats.draft_rows += count;
     ++state.stats.drafts;
     return mx::astype(mx::argmax(mx::reshape(scores, {-1}), 0), mx::uint32);
+}
+
+// Fold `pairs` and return full-vocabulary draft logits [1, V] for sampled drafting.
+inline Array draft_full_scores(const Weights& weights, const Layout& layout,
+                               const attention_detail::RotaryEmbedding& rotary, State& state,
+                               const Pairs& pairs) {
+    if (!state.valid) {
+        throw std::logic_error("MTP head timeline is invalid");
+    }
+    const int count = pairs.hidden.shape(0);
+    auto out = draft_hidden(weights, layout, rotary, state, pairs);
+    auto scores = weights.linear(out, std::string(layout.head));
+    state.stats.draft_rows += count;
+    ++state.stats.drafts;
+    return scores;
 }
 
 struct DraftLane {
