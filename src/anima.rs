@@ -21,6 +21,7 @@ pub const ANIMA_MIN_DIM: i32 = 16;
 pub const ANIMA_MAX_DIM: i32 = 4096;
 pub const ANIMA_DEFAULT_SHIFT: f32 = 3.0;
 pub const ANIMA_T5_EOS_ID: u32 = 1;
+pub const ANIMA_LOAD_CACHE_CEILING_BYTES: u64 = 512 << 20;
 
 /// Tokenized Qwen3 and T5 inputs for a single prompt branch.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -94,9 +95,10 @@ pub enum AnimaRunStage {
     EncodeText = 0,
     EncodeConditioner = 1,
     PrepareDit = 2,
-    DenoiseStep = 3,
-    DecodeVae = 4,
-    Done = 5,
+    WarmResidentDit = 3,
+    DenoiseStep = 4,
+    DecodeVae = 5,
+    Done = 6,
 }
 
 impl TryFrom<i32> for AnimaRunStage {
@@ -107,9 +109,10 @@ impl TryFrom<i32> for AnimaRunStage {
             0 => Ok(Self::EncodeText),
             1 => Ok(Self::EncodeConditioner),
             2 => Ok(Self::PrepareDit),
-            3 => Ok(Self::DenoiseStep),
-            4 => Ok(Self::DecodeVae),
-            5 => Ok(Self::Done),
+            3 => Ok(Self::WarmResidentDit),
+            4 => Ok(Self::DenoiseStep),
+            5 => Ok(Self::DecodeVae),
+            6 => Ok(Self::Done),
             _ => Err(format!("Unknown Anima run stage code: {value}").into()),
         }
     }
@@ -460,6 +463,44 @@ fn validate_token_pair(tokens: &AnimaPromptTokens, branch: &str) -> Result<()> {
     Ok(())
 }
 
+fn next_stage_after(step: AnimaRunStep) -> AnimaRunStage {
+    if step.done {
+        return AnimaRunStage::Done;
+    }
+    match step.stage {
+        AnimaRunStage::EncodeText => {
+            if step.step_index >= step.total_steps {
+                AnimaRunStage::EncodeConditioner
+            } else {
+                AnimaRunStage::EncodeText
+            }
+        }
+        AnimaRunStage::EncodeConditioner => AnimaRunStage::PrepareDit,
+        AnimaRunStage::PrepareDit => {
+            if step.step_index >= step.total_steps {
+                AnimaRunStage::WarmResidentDit
+            } else {
+                AnimaRunStage::PrepareDit
+            }
+        }
+        AnimaRunStage::WarmResidentDit => {
+            if step.step_index >= step.total_steps {
+                AnimaRunStage::DenoiseStep
+            } else {
+                AnimaRunStage::WarmResidentDit
+            }
+        }
+        AnimaRunStage::DenoiseStep => {
+            if step.step_index + 1 >= step.total_steps {
+                AnimaRunStage::DecodeVae
+            } else {
+                AnimaRunStage::DenoiseStep
+            }
+        }
+        AnimaRunStage::DecodeVae | AnimaRunStage::Done => AnimaRunStage::Done,
+    }
+}
+
 fn with_vae_cache<B: crate::governor::LimitBackend, T>(
     arbiter: &crate::governor::WiredLimitArbiter<B>,
     manage_cache_limit: bool,
@@ -470,19 +511,52 @@ fn with_vae_cache<B: crate::governor::LimitBackend, T>(
         step.stage == AnimaRunStage::DenoiseStep && step.step_index + 1 == step.total_steps
     });
     let mut cache = (manage_cache_limit && decode_vae)
-        .then(|| arbiter.cache_ceiling_lease(512 << 20))
+        .then(|| arbiter.cache_ceiling_lease(ANIMA_LOAD_CACHE_CEILING_BYTES))
         .transpose()?;
-    let step = advance()?;
+    let result = advance();
     if let Some(cache) = cache.as_mut() {
-        cache.finish()?;
+        let finish = cache.finish();
+        if result.is_ok() {
+            finish?;
+        }
     }
-    Ok(step)
+    result
+}
+
+fn with_stage_cache<B: crate::governor::LimitBackend, T>(
+    arbiter: &crate::governor::WiredLimitArbiter<B>,
+    manage_cache_limit: bool,
+    next_stage: AnimaRunStage,
+    last_step: Option<AnimaRunStep>,
+    advance: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    if next_stage == AnimaRunStage::DecodeVae {
+        return with_vae_cache(arbiter, manage_cache_limit, last_step, advance);
+    }
+    let scoped = matches!(
+        next_stage,
+        AnimaRunStage::EncodeText
+            | AnimaRunStage::PrepareDit
+            | AnimaRunStage::WarmResidentDit
+    );
+    let mut cache = (manage_cache_limit && scoped)
+        .then(|| arbiter.cache_ceiling_lease(ANIMA_LOAD_CACHE_CEILING_BYTES))
+        .transpose()?;
+    let result = advance();
+    if let Some(cache) = cache.as_mut() {
+        let finish = cache.finish();
+        if result.is_ok() {
+            finish?;
+        }
+    }
+    result
 }
 
 /// Stateful staged Anima generation handle yielding at stage and denoising-step boundaries.
 pub struct AnimaRun {
     ptr: NonNull<c_void>,
     last_step: Option<AnimaRunStep>,
+    next_stage: AnimaRunStage,
     manage_cache_limit: bool,
 }
 
@@ -616,6 +690,7 @@ impl AnimaRun {
         Ok(Self {
             ptr,
             last_step: None,
+            next_stage: AnimaRunStage::EncodeText,
             manage_cache_limit: request.manage_cache_limit,
         })
     }
@@ -655,12 +730,20 @@ impl AnimaRun {
 
     /// Advances execution by one stage or one denoising step and yields at the boundary.
     pub fn advance(&mut self) -> Result<AnimaRunStep> {
-        with_vae_cache(
-            crate::governor::WiredLimitArbiter::global(),
-            self.manage_cache_limit,
-            self.last_step,
-            || self.advance_native(),
-        )
+        self.advance_with_arbiter(crate::governor::WiredLimitArbiter::global())
+    }
+
+    /// Advances one tick while scoping the load or VAE cache ceiling lease strictly to this tick.
+    pub fn advance_with_arbiter<B: crate::governor::LimitBackend>(
+        &mut self,
+        arbiter: &crate::governor::WiredLimitArbiter<B>,
+    ) -> Result<AnimaRunStep> {
+        let manage_cache_limit = self.manage_cache_limit;
+        let next_stage = self.next_stage;
+        let last_step = self.last_step;
+        with_stage_cache(arbiter, manage_cache_limit, next_stage, last_step, || {
+            self.advance_native()
+        })
     }
 
     fn advance_native(&mut self) -> Result<AnimaRunStep> {
@@ -686,12 +769,18 @@ impl AnimaRun {
         };
         // Keep the native stage even if restoring the temporary cache limit fails.
         self.last_step = Some(step);
+        self.next_stage = next_stage_after(step);
         Ok(step)
     }
 
     /// Returns the most recent completed step reported by [`Self::advance`], if any.
     pub fn last_step(&self) -> Option<AnimaRunStep> {
         self.last_step
+    }
+
+    /// Returns the stage that the next [`Self::advance`] call will execute.
+    pub fn next_stage(&self) -> AnimaRunStage {
+        self.next_stage
     }
 
     /// Takes the evaluated host `RGB8` image bytes (`width * height * 3`) once decoding is done.
@@ -872,6 +961,164 @@ mod tests {
     }
 
     #[test]
+    fn stage_cache_ceiling_scopes_load_and_vae_ticks_and_restores_on_error() {
+        use crate::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter};
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+        #[derive(Clone)]
+        struct TrackingBackend {
+            wired: Arc<AtomicU64>,
+            cache: Arc<AtomicU64>,
+            ceiling_hits: Arc<AtomicU64>,
+        }
+        impl LimitBackend for TrackingBackend {
+            fn exchange_wired_limit(&self, limit: u64) -> std::result::Result<u64, String> {
+                Ok(self.wired.swap(limit, Ordering::AcqRel))
+            }
+            fn exchange_cache_limit(&self, limit: u64) -> std::result::Result<u64, String> {
+                if limit == ANIMA_LOAD_CACHE_CEILING_BYTES {
+                    self.ceiling_hits.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(self.cache.swap(limit, Ordering::AcqRel))
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> std::result::Result<(), String> { Ok(()) }
+            fn clear_cache(&self) -> std::result::Result<(), String> { Ok(()) }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> { None }
+        }
+
+        let outer_cache = 2u64 << 30;
+        let cache = Arc::new(AtomicU64::new(outer_cache));
+        let ceiling_hits = Arc::new(AtomicU64::new(0));
+        let arbiter = WiredLimitArbiter::with_backend(
+            TrackingBackend {
+                wired: Arc::new(AtomicU64::new(32u64 << 30)),
+                cache: cache.clone(),
+                ceiling_hits: ceiling_hits.clone(),
+            },
+            None,
+            None,
+        );
+        let _outer = arbiter
+            .lease(WiredDemand {
+                cache_limit_bytes: Some(outer_cache),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cache.load(Ordering::Acquire), outer_cache);
+
+        let final_denoise = AnimaRunStep {
+            stage: AnimaRunStage::DenoiseStep,
+            done: false,
+            step_index: 1,
+            total_steps: 2,
+        };
+        let cases = [
+            (AnimaRunStage::EncodeText, true, None, ANIMA_LOAD_CACHE_CEILING_BYTES),
+            (AnimaRunStage::EncodeText, false, None, outer_cache),
+            (AnimaRunStage::EncodeConditioner, true, None, outer_cache),
+            (AnimaRunStage::PrepareDit, true, None, ANIMA_LOAD_CACHE_CEILING_BYTES),
+            (AnimaRunStage::PrepareDit, false, None, outer_cache),
+            (AnimaRunStage::WarmResidentDit, true, None, ANIMA_LOAD_CACHE_CEILING_BYTES),
+            (AnimaRunStage::WarmResidentDit, false, None, outer_cache),
+            (AnimaRunStage::DenoiseStep, true, None, outer_cache),
+            (AnimaRunStage::DecodeVae, true, Some(final_denoise), ANIMA_LOAD_CACHE_CEILING_BYTES),
+            (AnimaRunStage::DecodeVae, false, Some(final_denoise), outer_cache),
+            (AnimaRunStage::Done, true, None, outer_cache),
+        ];
+
+        for (stage, manage, last_step, expected) in cases {
+            let hits_before = ceiling_hits.load(Ordering::Relaxed);
+            with_stage_cache(&arbiter, manage, stage, last_step, || {
+                assert_eq!(cache.load(Ordering::Acquire), expected, "{stage:?}");
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(cache.load(Ordering::Acquire), outer_cache, "{stage:?} ok restore");
+            if expected == ANIMA_LOAD_CACHE_CEILING_BYTES {
+                assert_eq!(ceiling_hits.load(Ordering::Relaxed), hits_before + 1);
+            } else {
+                assert_eq!(ceiling_hits.load(Ordering::Relaxed), hits_before);
+            }
+
+            let err = with_stage_cache(&arbiter, manage, stage, last_step, || -> Result<()> {
+                assert_eq!(cache.load(Ordering::Acquire), expected, "{stage:?} err");
+                Err("injected stage failure".into())
+            });
+            assert!(err.is_err());
+            assert_eq!(cache.load(Ordering::Acquire), outer_cache, "{stage:?} err restore");
+        }
+
+        // Verify deterministic stage transitions across multi-tick boundaries.
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::EncodeText, done: false, step_index: 4, total_steps: 6,
+            }),
+            AnimaRunStage::EncodeText
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::EncodeText, done: false, step_index: 6, total_steps: 6,
+            }),
+            AnimaRunStage::EncodeConditioner
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::EncodeConditioner, done: false, step_index: 1, total_steps: 1,
+            }),
+            AnimaRunStage::PrepareDit
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::PrepareDit, done: false, step_index: 2, total_steps: 5,
+            }),
+            AnimaRunStage::PrepareDit
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::PrepareDit, done: false, step_index: 5, total_steps: 5,
+            }),
+            AnimaRunStage::WarmResidentDit
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::WarmResidentDit, done: false, step_index: 1, total_steps: 2,
+            }),
+            AnimaRunStage::WarmResidentDit
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::WarmResidentDit, done: false, step_index: 2, total_steps: 2,
+            }),
+            AnimaRunStage::DenoiseStep
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::WarmResidentDit, done: false, step_index: 0, total_steps: 0,
+            }),
+            AnimaRunStage::DenoiseStep
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::DenoiseStep, done: false, step_index: 0, total_steps: 2,
+            }),
+            AnimaRunStage::DenoiseStep
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::DenoiseStep, done: false, step_index: 1, total_steps: 2,
+            }),
+            AnimaRunStage::DecodeVae
+        );
+        assert_eq!(
+            next_stage_after(AnimaRunStep {
+                stage: AnimaRunStage::DecodeVae, done: true, step_index: 2, total_steps: 2,
+            }),
+            AnimaRunStage::Done
+        );
+    }
+
+    #[test]
     fn empty_prompt_produces_asymmetric_qwen_and_t5_tokens() {
         let qwen = synthetic_qwen_tokenizer();
         let t5 = synthetic_t5_tokenizer();
@@ -947,10 +1194,11 @@ mod tests {
         assert_eq!(AnimaRunStage::try_from(0).unwrap(), AnimaRunStage::EncodeText);
         assert_eq!(AnimaRunStage::try_from(1).unwrap(), AnimaRunStage::EncodeConditioner);
         assert_eq!(AnimaRunStage::try_from(2).unwrap(), AnimaRunStage::PrepareDit);
-        assert_eq!(AnimaRunStage::try_from(3).unwrap(), AnimaRunStage::DenoiseStep);
-        assert_eq!(AnimaRunStage::try_from(4).unwrap(), AnimaRunStage::DecodeVae);
-        assert_eq!(AnimaRunStage::try_from(5).unwrap(), AnimaRunStage::Done);
-        assert!(AnimaRunStage::try_from(6).is_err());
+        assert_eq!(AnimaRunStage::try_from(3).unwrap(), AnimaRunStage::WarmResidentDit);
+        assert_eq!(AnimaRunStage::try_from(4).unwrap(), AnimaRunStage::DenoiseStep);
+        assert_eq!(AnimaRunStage::try_from(5).unwrap(), AnimaRunStage::DecodeVae);
+        assert_eq!(AnimaRunStage::try_from(6).unwrap(), AnimaRunStage::Done);
+        assert!(AnimaRunStage::try_from(7).is_err());
 
         let pending = AnimaRunStep {
             stage: AnimaRunStage::DenoiseStep,

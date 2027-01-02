@@ -400,9 +400,12 @@ impl StagedImage {
                     width: width as i32,
                     height: height as i32,
                     seed,
-                    manage_cache_limit: false,
+                    manage_cache_limit: true,
                 })
-                .map(NativeRun::Anima)
+                .map(|run| NativeRun::Anima {
+                    run,
+                    denoise_steps: steps as u32,
+                })
             }
             (
                 StagedImagePaths::Krea2(paths),
@@ -502,7 +505,10 @@ impl Drop for StagedWiredSlot {
 }
 
 enum NativeRun {
-    Anima(AnimaRun),
+    Anima {
+        run: AnimaRun,
+        denoise_steps: u32,
+    },
     Krea2 {
         run: Krea2Run,
         transformer_path: PathBuf,
@@ -538,21 +544,25 @@ impl NativeRun {
             else { ImageStage::DecodingVae }
         };
         match self {
-            Self::Anima(run) => run
+            Self::Anima { run, denoise_steps } => run
                 .advance()
                 .map(|step| {
+                    let pre_denoise = matches!(
+                        step.stage,
+                        AnimaRunStage::EncodeText
+                            | AnimaRunStage::EncodeConditioner
+                            | AnimaRunStage::PrepareDit
+                            | AnimaRunStage::WarmResidentDit
+                    );
+                    let (step_index, total_steps) = if pre_denoise {
+                        (0, *denoise_steps)
+                    } else {
+                        (step.step_index as u32, step.total_steps as u32)
+                    };
                     Some((
-                        stage(
-                            matches!(
-                                step.stage,
-                                AnimaRunStage::EncodeText
-                                    | AnimaRunStage::EncodeConditioner
-                                    | AnimaRunStage::PrepareDit
-                            ),
-                            step.stage == AnimaRunStage::DenoiseStep,
-                        ),
-                        step.step_index as u32,
-                        step.total_steps as u32,
+                        stage(pre_denoise, step.stage == AnimaRunStage::DenoiseStep),
+                        step_index,
+                        total_steps,
                         step.done,
                     ))
                 })
@@ -645,7 +655,7 @@ impl NativeRun {
 
     fn take_frame(&mut self) -> Result<HandoffFrame> {
         let (width, height, data) = match self {
-            Self::Anima(run) => run.take_rgb8(),
+            Self::Anima { run, .. } => run.take_rgb8(),
             Self::Krea2 { run, .. } => run.take_rgb8().map(|f| (f.width, f.height, f.rgb_u8)),
             Self::H3(run) => run.take_rgb8().map(|f| (f.width, f.height, f.rgb8)),
         }
@@ -2041,5 +2051,423 @@ mod tests {
             panic!("expected H3 preparation");
         };
         assert!(missing_adaln.is_none());
+    }
+
+
+    fn write_synthetic_anima_checkpoint(
+        root: &Path,
+        qwen_layers: usize,
+        dit_layers: usize,
+    ) -> vesperforge::image_manifest::AnimaPaths {
+        use vesperforge::image_manifest::AnimaPaths;
+
+        let te_dir = root.join("qwen3");
+        fs::create_dir_all(&te_dir).unwrap();
+        fs::write(
+            te_dir.join("config.json"),
+            format!(
+                r#"{{"num_hidden_layers":{qwen_layers},"hidden_size":256,"intermediate_size":256,"num_attention_heads":2,"num_key_value_heads":1,"head_dim":128,"rope_theta":1000000.0,"rms_norm_eps":1e-6}}"#
+            ),
+        )
+        .unwrap();
+
+        let mut seed = 7100u32;
+        let te_h = 256usize;
+        let mut te_tensors = Vec::new();
+        let r = "model.language_model.";
+        te_tensors.push(make_bf16_tensor(format!("{r}embed_tokens.weight"), vec![16, te_h], &mut seed, 0.05, 0.0));
+        for i in 0..qwen_layers {
+            let l = format!("{r}layers.{i}");
+            te_tensors.push(make_bf16_tensor(format!("{l}.input_layernorm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.q_proj.weight"), vec![256, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.k_proj.weight"), vec![128, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.v_proj.weight"), vec![128, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.o_proj.weight"), vec![te_h, 256], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.q_norm.weight"), vec![128], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.self_attn.k_norm.weight"), vec![128], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.post_attention_layernorm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.gate_proj.weight"), vec![te_h, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.up_proj.weight"), vec![te_h, te_h], &mut seed, 0.02, 0.0));
+            te_tensors.push(make_bf16_tensor(format!("{l}.mlp.down_proj.weight"), vec![te_h, te_h], &mut seed, 0.02, 0.0));
+        }
+        te_tensors.push(make_bf16_tensor(format!("{r}norm.weight"), vec![te_h], &mut seed, 0.02, 1.0));
+        write_safetensors_file(&te_dir.join("model.safetensors"), &te_tensors);
+
+        let dit_path = root.join("anima_dit.safetensors");
+        let d = 256usize;
+        let ff = 512usize;
+        let td = 256usize;
+        let rank = 256usize;
+        let pfx = "net.";
+        let mut dit_tensors = Vec::new();
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}x_embedder.proj.1.weight"), vec![d, 64], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}t_embedder.1.linear_1.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}t_embedder.1.linear_2.weight"), vec![3 * d, d], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor(format!("{pfx}t_embedding_norm.weight"), vec![d], &mut seed, 0.02, 1.0));
+        for i in 0..dit_layers {
+            let p = format!("{pfx}blocks.{i}");
+            dit_tensors.push(make_bf16_tensor(format!("{p}.self_attn.q_proj.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.self_attn.k_proj.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.self_attn.v_proj.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.self_attn.output_proj.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.q_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.k_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.cross_attn.q_proj.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.cross_attn.k_proj.weight"), vec![d, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.cross_attn.v_proj.weight"), vec![d, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.cross_attn.output_proj.weight"), vec![d, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.q_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.k_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.mlp.layer1.weight"), vec![ff, d], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_bf16_tensor(format!("{p}.mlp.layer2.weight"), vec![d, ff], &mut seed, 0.02, 0.0));
+            for part in ["self_attn", "cross_attn", "mlp"] {
+                dit_tensors.push(make_bf16_tensor(format!("{p}.adaln_modulation_{part}.1.weight"), vec![rank, d], &mut seed, 0.02, 0.0));
+                dit_tensors.push(make_bf16_tensor(format!("{p}.adaln_modulation_{part}.2.weight"), vec![3 * d, rank], &mut seed, 0.02, 0.0));
+            }
+        }
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}final_layer.linear.weight"), vec![64, d], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}final_layer.adaln_modulation.1.weight"), vec![rank, d], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_bf16_tensor(format!("{pfx}final_layer.adaln_modulation.2.weight"), vec![2 * d, rank], &mut seed, 0.02, 0.0));
+
+        // Embedded 2-layer llm_adapter.
+        let cpfx = "net.llm_adapter.";
+        dit_tensors.push(make_f32_tensor(format!("{cpfx}embed.weight"), vec![64, td], &mut seed, 0.05, 0.0));
+        for i in 0..2usize {
+            let p = format!("{cpfx}blocks.{i}");
+            dit_tensors.push(make_f32_tensor(format!("{p}.norm_self_attn.weight"), vec![td], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.q_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.k_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.v_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.o_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.q_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.self_attn.k_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.norm_cross_attn.weight"), vec![td], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.q_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.k_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.v_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.o_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.q_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.cross_attn.k_norm.weight"), vec![64], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.norm_mlp.weight"), vec![td], &mut seed, 0.02, 1.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.mlp.0.weight"), vec![ff, td], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.mlp.0.bias"), vec![ff], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.mlp.2.weight"), vec![td, ff], &mut seed, 0.02, 0.0));
+            dit_tensors.push(make_f32_tensor(format!("{p}.mlp.2.bias"), vec![td], &mut seed, 0.02, 0.0));
+        }
+        dit_tensors.push(make_f32_tensor(format!("{cpfx}out_proj.weight"), vec![td, td], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor(format!("{cpfx}out_proj.bias"), vec![td], &mut seed, 0.02, 0.0));
+        dit_tensors.push(make_f32_tensor(format!("{cpfx}norm.weight"), vec![td], &mut seed, 0.02, 1.0));
+        write_safetensors_file(&dit_path, &dit_tensors);
+
+        let vae_path = root.join("vae.safetensors");
+        let chs = [32usize, 32, 16, 8];
+        let mut vae_tensors = Vec::new();
+        fn add_conv3d(
+            out: &mut Vec<SynthTensor>,
+            p: &str,
+            oc: usize,
+            ic: usize,
+            kh: usize,
+            kw: usize,
+            seed: &mut u32,
+        ) {
+            out.push(make_f32_tensor(format!("{p}.weight"), vec![oc, ic, 1, kh, kw], seed, 0.02, 0.0));
+            out.push(make_f32_tensor(format!("{p}.bias"), vec![oc], seed, 0.01, 0.0));
+        }
+        fn add_res(out: &mut Vec<SynthTensor>, p: &str, ic: usize, oc: usize, seed: &mut u32) {
+            out.push(make_f32_tensor(format!("{p}.norm1.gamma"), vec![ic, 1, 1, 1], seed, 0.05, 1.0));
+            add_conv3d(out, &format!("{p}.conv1"), oc, ic, 3, 3, seed);
+            out.push(make_f32_tensor(format!("{p}.norm2.gamma"), vec![oc, 1, 1, 1], seed, 0.05, 1.0));
+            add_conv3d(out, &format!("{p}.conv2"), oc, oc, 3, 3, seed);
+            if ic != oc {
+                add_conv3d(out, &format!("{p}.conv_shortcut"), oc, ic, 1, 1, seed);
+            }
+        }
+        add_conv3d(&mut vae_tensors, "post_quant_conv", 16, 16, 1, 1, &mut seed);
+        add_conv3d(&mut vae_tensors, "decoder.conv_in", chs[0], 16, 3, 3, &mut seed);
+        add_res(&mut vae_tensors, "decoder.mid_block.resnets.0", chs[0], chs[0], &mut seed);
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.norm.gamma", vec![chs[0], 1, 1], &mut seed, 0.05, 1.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.to_qkv.weight", vec![3 * chs[0], chs[0], 1, 1], &mut seed, 0.02, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.to_qkv.bias", vec![3 * chs[0]], &mut seed, 0.01, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.proj.weight", vec![chs[0], chs[0], 1, 1], &mut seed, 0.02, 0.0));
+        vae_tensors.push(make_f32_tensor("decoder.mid_block.attentions.0.proj.bias", vec![chs[0]], &mut seed, 0.01, 0.0));
+        add_res(&mut vae_tensors, "decoder.mid_block.resnets.1", chs[0], chs[0], &mut seed);
+        let mut cur = chs[0];
+        for (st, &target) in chs.iter().enumerate() {
+            for r in 0..3usize {
+                add_res(&mut vae_tensors, &format!("decoder.up_blocks.{st}.resnets.{r}"), cur, target, &mut seed);
+                cur = target;
+            }
+            if st < 3 {
+                let up = format!("decoder.up_blocks.{st}.upsamplers.0.resample.1");
+                vae_tensors.push(make_f32_tensor(format!("{up}.weight"), vec![cur / 2, cur, 3, 3], &mut seed, 0.02, 0.0));
+                vae_tensors.push(make_f32_tensor(format!("{up}.bias"), vec![cur / 2], &mut seed, 0.01, 0.0));
+                cur /= 2;
+            }
+        }
+        vae_tensors.push(make_f32_tensor("decoder.norm_out.gamma", vec![8, 1, 1, 1], &mut seed, 0.05, 1.0));
+        add_conv3d(&mut vae_tensors, "decoder.conv_out", 3, 8, 3, 3, &mut seed);
+        write_safetensors_file(&vae_path, &vae_tensors);
+
+        let qwen_tok = root.join("qwen_tok.json");
+        let t5_tok = root.join("t5_tok.json");
+        write_tokenizer(&qwen_tok, 1);
+        write_tokenizer(&t5_tok, 1);
+
+        AnimaPaths {
+            text_encoder: te_dir,
+            text_conditioner: None,
+            transformer: dit_path,
+            vae: vae_path,
+            qwen_tokenizer: qwen_tok,
+            t5_tokenizer: t5_tok,
+            is_diffusers_layout: false,
+        }
+    }
+
+    fn synth_anima_tokens() -> AnimaPromptTokens {
+        AnimaPromptTokens {
+            qwen_ids: vec![2, 3, 4],
+            qwen_mask: vec![1, 1, 1],
+            t5_ids: vec![5, 1],
+            t5_mask: vec![1, 1],
+        }
+    }
+
+    #[test]
+    fn anima_staged_yield_releases_cache_ceiling_lease_across_all_ticks() {
+        use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+        use vesperforge::anima::ANIMA_LOAD_CACHE_CEILING_BYTES;
+        use vesperforge::governor::{LimitBackend, UnloadBarrierSnapshot, WiredDemand, WiredLimitArbiter};
+
+        struct IsolatedBackend {
+            wired: AtomicU64,
+            cache: Arc<AtomicU64>,
+            ceiling_hits: Arc<AtomicU64>,
+        }
+        impl LimitBackend for IsolatedBackend {
+            fn exchange_wired_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                Ok(self.wired.swap(requested, AtomicOrdering::AcqRel))
+            }
+            fn exchange_cache_limit(&self, requested: u64) -> std::result::Result<u64, String> {
+                if requested == ANIMA_LOAD_CACHE_CEILING_BYTES {
+                    self.ceiling_hits.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                Ok(self.cache.swap(requested, AtomicOrdering::AcqRel))
+            }
+            fn purge_tls_caches(&self) {}
+            fn sync_all_streams(&self) -> std::result::Result<(), String> { Ok(()) }
+            fn clear_cache(&self) -> std::result::Result<(), String> { Ok(()) }
+            fn memory_counters(&self) -> Option<UnloadBarrierSnapshot> {
+                Some(UnloadBarrierSnapshot::default())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_anima_checkpoint(dir.path(), 6, 5);
+        let pos = synth_anima_tokens();
+        let outer_cache = 2u64 << 30;
+        let cache = Arc::new(AtomicU64::new(outer_cache));
+        let ceiling_hits = Arc::new(AtomicU64::new(0));
+        let arbiter = WiredLimitArbiter::with_backend(
+            IsolatedBackend {
+                wired: AtomicU64::new(32u64 << 30),
+                cache: cache.clone(),
+                ceiling_hits: ceiling_hits.clone(),
+            },
+            None,
+            None,
+        );
+        let _outer = arbiter
+            .lease(WiredDemand {
+                cache_limit_bytes: Some(outer_cache),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut run = AnimaRun::new(&AnimaRunRequest {
+            paths: &paths,
+            positive: &pos,
+            negative: None,
+            noise_file: None,
+            dump_stages_dir: None,
+            loras: &[],
+            sampler: FlowSampler::Euler,
+            schedule: FlowSchedule::Simple,
+            steps: 1,
+            cfg_scale: 1.0,
+            shift: ANIMA_DEFAULT_SHIFT,
+            width: 32,
+            height: 32,
+            seed: 42,
+            manage_cache_limit: true,
+        })
+        .unwrap();
+
+        let mut te_ticks = 0usize;
+        while run.next_stage() == AnimaRunStage::EncodeText {
+            let hits_before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            let step = run.advance_with_arbiter(&arbiter).unwrap();
+            assert_eq!(step.stage, AnimaRunStage::EncodeText);
+            assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), hits_before + 1);
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+            te_ticks += 1;
+        }
+        assert_eq!(te_ticks, 2);
+
+        let hits_before_cond = ceiling_hits.load(AtomicOrdering::Relaxed);
+        let cond = run.advance_with_arbiter(&arbiter).unwrap();
+        assert_eq!(cond.stage, AnimaRunStage::EncodeConditioner);
+        assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), hits_before_cond);
+        assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+
+        let mut prep_ticks = 0usize;
+        while run.next_stage() == AnimaRunStage::PrepareDit {
+            let hits_before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            let step = run.advance_with_arbiter(&arbiter).unwrap();
+            assert_eq!(step.stage, AnimaRunStage::PrepareDit);
+            assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), hits_before + 1);
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+            prep_ticks += 1;
+        }
+        assert_eq!(prep_ticks, 5);
+
+        let mut warm_ticks = 0usize;
+        while run.next_stage() == AnimaRunStage::WarmResidentDit {
+            let hits_before = ceiling_hits.load(AtomicOrdering::Relaxed);
+            let step = run.advance_with_arbiter(&arbiter).unwrap();
+            assert_eq!(step.stage, AnimaRunStage::WarmResidentDit);
+            assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), hits_before + 1);
+            assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+            warm_ticks += 1;
+        }
+        assert_eq!(warm_ticks, 5);
+
+        let hits_before_denoise = ceiling_hits.load(AtomicOrdering::Relaxed);
+        let denoise = run.advance_with_arbiter(&arbiter).unwrap();
+        assert_eq!(denoise.stage, AnimaRunStage::DenoiseStep);
+        assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), hits_before_denoise);
+        assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+
+        let hits_before_vae = ceiling_hits.load(AtomicOrdering::Relaxed);
+        let vae = run.advance_with_arbiter(&arbiter).unwrap();
+        assert_eq!(vae.stage, AnimaRunStage::DecodeVae);
+        assert!(vae.done);
+        assert_eq!(ceiling_hits.load(AtomicOrdering::Relaxed), hits_before_vae + 1);
+        assert_eq!(cache.load(AtomicOrdering::Acquire), outer_cache);
+    }
+
+    #[test]
+    fn anima_staged_cooperative_interleaving_and_abort_retires_wired_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = write_synthetic_anima_checkpoint(dir.path(), 6, 4);
+        let pos = synth_anima_tokens();
+
+        let denoise_steps = 2usize;
+        let make_staged = |seed: u64| -> StagedRun {
+            let slot = StagedWiredSlot(
+                WiredLimitArbiter::global()
+                    .acquire_slot(WiredDemand {
+                        resident_wired_bytes: 64 << 20,
+                        target_wired_bytes: None,
+                        cache_limit_bytes: None,
+                    })
+                    .unwrap(),
+            );
+            let run = AnimaRun::new(&AnimaRunRequest {
+                paths: &paths,
+                positive: &pos,
+                negative: None,
+                noise_file: None,
+                dump_stages_dir: None,
+                loras: &[],
+                sampler: FlowSampler::Euler,
+                schedule: FlowSchedule::Simple,
+                steps: denoise_steps,
+                cfg_scale: 1.0,
+                shift: ANIMA_DEFAULT_SHIFT,
+                width: 32,
+                height: 32,
+                seed,
+                manage_cache_limit: true,
+            })
+            .unwrap();
+            StagedRun {
+                active: Some((
+                    NativeRun::Anima {
+                        run,
+                        denoise_steps: denoise_steps as u32,
+                    },
+                    slot,
+                )),
+                cancel: Arc::new(AtomicBool::new(false)),
+                wake: Arc::new(Mutex::new(None)),
+                progress: (ImageStage::EncodingPrompt, 0, denoise_steps as u32),
+                pipeline: ImagePipeline::default(),
+                handoff_only: false,
+            }
+        };
+
+        let before_slots = WiredLimitArbiter::global().active_slot_count();
+        let mut run_a = make_staged(101);
+        let mut run_b = make_staged(202);
+        assert_eq!(
+            WiredLimitArbiter::global().active_slot_count(),
+            before_slots + 2
+        );
+
+        // Interleave ticks between run_a and run_b across EncodeText, PrepareDit, and WarmResidentDit.
+        let mut a_done = false;
+        let mut b_aborted = false;
+        let mut b_ticks = 0usize;
+        let mut prev_step = 0u32;
+        let mut saw_encoding_prompt = 0usize;
+        let mut saw_denoising_steps = Vec::new();
+        let mut saw_decoding_vae = false;
+        while !a_done {
+            if let Some(ImageStageOutput::Asset(asset)) = run_a.advance_stage().unwrap() {
+                assert_eq!(asset.media_type, "image/png");
+                assert!(!asset.bytes.is_empty());
+                a_done = true;
+            }
+            let (step, total) = run_a.step_progress().unwrap();
+            assert!(step >= prev_step, "step progress must be monotonically non-decreasing");
+            assert!(step <= total, "step progress {step} must never exceed total {total}");
+            assert_eq!(total, denoise_steps as u32);
+            match run_a.stage() {
+                ImageStage::EncodingPrompt => {
+                    assert_eq!(step, 0);
+                    saw_encoding_prompt += 1;
+                }
+                ImageStage::Denoising => {
+                    saw_denoising_steps.push(step);
+                }
+                ImageStage::DecodingVae => {
+                    assert_eq!(step, denoise_steps as u32);
+                    saw_decoding_vae = true;
+                }
+                _ => panic!("unexpected image stage"),
+            }
+            prev_step = step;
+            if !b_aborted {
+                assert!(run_b.advance_stage().unwrap().is_none());
+                b_ticks += 1;
+                // Abort run_b mid-WarmResidentDit (after 2 TE + 1 Cond + 3 Prep + 1 Warm = 7 ticks).
+                if b_ticks == 7 {
+                    run_b.abort();
+                    b_aborted = true;
+                    assert!(run_b.advance_stage().is_err());
+                    assert_eq!(
+                        WiredLimitArbiter::global().active_slot_count(),
+                        before_slots + 1
+                    );
+                }
+            }
+        }
+        assert!(saw_encoding_prompt >= 10);
+        assert_eq!(saw_denoising_steps, vec![0, 1]);
+        assert!(saw_decoding_vae);
+        assert!(b_aborted);
+        assert_eq!(WiredLimitArbiter::global().active_slot_count(), before_slots);
     }
 }

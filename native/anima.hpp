@@ -177,10 +177,13 @@ int resolve_anima_resident_layers(const Weights& w, const DitConfig& cfg,
                                   size_t extra_resident_bytes = 0);
 
 // Moves streamable block weights for layers [resident_layers, cfg.num_layers) out
-// of `w` into an AnimaDitLayerStream and merges resident deferred dense LoRAs.
+// of `w` into an AnimaDitLayerStream. When merge_resident_loras is true, merges
+// resident deferred dense LoRAs into `w` and clears deferred_dense. When false,
+// leaves resident entries in deferred_dense for WarmResidentDit to merge in place.
 AnimaDitLayerStream split_anima_streamed_layers(
     Weights& w, const DitConfig& cfg, int resident_layers,
-    AnimaDeferredDenseLoraMap* deferred_dense = nullptr);
+    AnimaDeferredDenseLoraMap* deferred_dense = nullptr,
+    bool merge_resident_loras = true);
 
 // Exact erf GELU: 0.5 * x * (1 + erf(x / sqrt(2))).
 Array exact_gelu(const Array& x);
@@ -288,9 +291,10 @@ enum VfAnimaRunStage : int32_t {
     VF_ANIMA_STAGE_ENCODE_TEXT = 0,
     VF_ANIMA_STAGE_ENCODE_CONDITIONER = 1,
     VF_ANIMA_STAGE_PREPARE_DIT = 2,
-    VF_ANIMA_STAGE_DENOISE_STEP = 3,
-    VF_ANIMA_STAGE_DECODE_VAE = 4,
-    VF_ANIMA_STAGE_DONE = 5,
+    VF_ANIMA_STAGE_WARM_RESIDENT_DIT = 3,
+    VF_ANIMA_STAGE_DENOISE_STEP = 4,
+    VF_ANIMA_STAGE_DECODE_VAE = 5,
+    VF_ANIMA_STAGE_DONE = 6,
 };
 
 struct VfAnimaRequest {

@@ -1135,7 +1135,8 @@ Weights materialize_anima_streamed_block(const Weights& base_w,
     return lw;
 }
 
-std::pair<CrossKvCache, std::optional<CrossKvCache>> precompute_cross_kv_and_release(
+[[maybe_unused]] std::pair<CrossKvCache, std::optional<CrossKvCache>>
+precompute_cross_kv_and_release(
     Weights& w, AnimaLoraBypasses& bypasses,
     const Array& pos_cond, const Array* neg_cond,
     const DitConfig& cfg, bool use_sink) {
@@ -1238,7 +1239,8 @@ std::pair<CrossKvCache, std::optional<CrossKvCache>> precompute_cross_kv_and_rel
 // projections. Each step keeps its own one-row products because a multi-row product can round
 // differently. Projections load and drop one layer at a time. Returns an empty table and keeps the
 // projections when the table would not be smaller, so each step then computes its own modulation.
-std::vector<StepModulation> precompute_step_modulations(Weights& w, std::span<const float> sigmas,
+[[maybe_unused]] std::vector<StepModulation> precompute_step_modulations(
+    Weights& w, std::span<const float> sigmas,
                                                         const DitConfig& cfg,
                                                         AnimaLoraBypasses& bypasses) {
     const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
@@ -1881,12 +1883,52 @@ vf::image_text::Qwen3TextConfig load_qwen3_text_config(const std::filesystem::pa
     return qcfg;
 }
 
+constexpr int kTextEncodeResidentLayersPerTick = 4;
+constexpr int kTextEncodeStreamedLayersPerTick = 1;
+constexpr int kPrepareModLayersPerTick = 4;
+constexpr int kPrepareCrossKvLayersPerTick = 4;
+constexpr int kWarmResidentLayersPerTick = 1;
+
+struct AnimaPrepareState {
+    enum class Phase {
+        InitAndLoad,
+        PrecomputeModulations,
+        PrecomputeCrossKv,
+    };
+
+    Phase phase = Phase::InitAndLoad;
+    int hp = 0;
+    int wp = 0;
+    size_t completed_ticks = 0;
+
+    bool mod_initialized = false;
+    int mod_next_layer = 0;
+    std::vector<TimestepCond> mod_conds;
+
+    bool kv_initialized = false;
+    int kv_next_layer = 0;
+    int pos_t_ctx = 0;
+    int neg_t_ctx = 0;
+    std::optional<Array> pos_ctx;
+    std::optional<Array> neg_ctx;
+    std::optional<vf::image_proj::RotatedQuantActivation> pos_ctx_qx;
+    std::optional<vf::image_proj::RotatedQuantActivation> neg_ctx_qx;
+};
+
+struct AnimaWarmState {
+    int resident_layers = 0;
+    int next_layer = 0;
+    int prefetched_layer = -1;
+    bool non_block_warmed = false;
+};
+
 class AnimaRun {
 public:
     enum class Stage {
         EncodeText,
         EncodeConditioner,
         PrepareDit,
+        WarmResidentDit,
         DenoiseStep,
         DecodeVae,
         Done,
@@ -1937,6 +1979,10 @@ public:
     AnimaRun& operator=(const AnimaRun&) = delete;
 
     void release_all() noexcept {
+        text_encoder_state_.reset();
+        prepare_state_.reset();
+        warm_state_.reset();
+        deferred_dense_.clear();
         pos_qwen_.reset();
         neg_qwen_.reset();
         pos_cond_.reset();
@@ -1983,6 +2029,8 @@ public:
                 return run_encode_conditioner();
             case Stage::PrepareDit:
                 return run_prepare_dit();
+            case Stage::WarmResidentDit:
+                return run_warm_resident_dit();
             case Stage::DenoiseStep:
                 return run_denoise_step();
             case Stage::DecodeVae:
@@ -2045,24 +2093,42 @@ public:
         return dit_bypasses_;
     }
 
+    const AnimaDeferredDenseLoraMap& deferred_dense() const noexcept {
+        return deferred_dense_;
+    }
+
+    int resident_dit_layers() const noexcept {
+        return resident_dit_layers_;
+    }
+
 private:
+    static size_t ceil_div_layers(int layers, int per_tick) noexcept {
+        if (layers <= 0) {
+            return 1;
+        }
+        return static_cast<size_t>((layers + per_tick - 1) / per_tick);
+    }
+
     VfAnimaRunStep run_encode_text() {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
-        if (dump_) {
-            std::vector<int32_t> q_ids(pos_qwen_ids_.size());
-            for (size_t i = 0; i < pos_qwen_ids_.size(); ++i) {
-                q_ids[i] = static_cast<int32_t>(pos_qwen_ids_[i]);
+        if (!text_encoder_state_) {
+            if (dump_) {
+                std::vector<int32_t> q_ids(pos_qwen_ids_.size());
+                for (size_t i = 0; i < pos_qwen_ids_.size(); ++i) {
+                    q_ids[i] = static_cast<int32_t>(pos_qwen_ids_[i]);
+                }
+                std::vector<int32_t> t_ids(pos_t5_ids_.size());
+                for (size_t i = 0; i < pos_t5_ids_.size(); ++i) {
+                    t_ids[i] = static_cast<int32_t>(pos_t5_ids_[i]);
+                }
+                stage_dump_.emplace(
+                    "qwen_ids",
+                    Array(q_ids.data(), {static_cast<int>(pos_qwen_ids_.size())}, mx::int32));
+                stage_dump_.emplace(
+                    "t5_ids",
+                    Array(t_ids.data(), {static_cast<int>(pos_t5_ids_.size())}, mx::int32));
             }
-            std::vector<int32_t> t_ids(pos_t5_ids_.size());
-            for (size_t i = 0; i < pos_t5_ids_.size(); ++i) {
-                t_ids[i] = static_cast<int32_t>(pos_t5_ids_[i]);
-            }
-            stage_dump_.emplace("qwen_ids", Array(q_ids.data(), {static_cast<int>(pos_qwen_ids_.size())}, mx::int32));
-            stage_dump_.emplace("t5_ids", Array(t_ids.data(), {static_cast<int>(pos_t5_ids_.size())}, mx::int32));
-        }
-
-        {
             const auto& path = text_encoder_.check();
             const auto qcfg = load_qwen3_text_config(path);
             std::vector<vf::image_text::Qwen3EncodeRequest> reqs;
@@ -2078,17 +2144,48 @@ private:
                 });
             }
             const std::array<int, 1> last_tap{qcfg.num_layers};
-            auto batch_taps = vf::image_text::encode_qwen3_taps_batch_from_path(
+            text_encoder_state_ = std::make_unique<vf::image_text::Qwen3BatchEncoder>(
                 path, reqs, last_tap, qcfg);
-            pos_qwen_.emplace(std::move(batch_taps[0][0]));
-            if (use_cfg_) {
-                neg_qwen_.emplace(std::move(batch_taps[1][0]));
-                mx::eval(*pos_qwen_, *neg_qwen_);
-            } else {
-                mx::eval(*pos_qwen_);
+            size_t te_bytes = 0;
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(path, ec)) {
+                te_bytes = static_cast<size_t>(std::filesystem::file_size(path, ec));
+            } else if (std::filesystem::is_directory(path, ec)) {
+                for (const auto& entry : std::filesystem::directory_iterator(path, ec)) {
+                    if (entry.is_regular_file(ec) && entry.path().extension() == ".safetensors") {
+                        te_bytes = sat_add(te_bytes, static_cast<size_t>(entry.file_size(ec)));
+                    }
+                }
             }
-            text_encoder_.check();
+            const bool te_streamed = vf::image_text::should_stream_qwen3_text_encoder(
+                te_bytes,
+                static_cast<size_t>(vf::gpu_working_set_bytes()),
+                0);
+            text_encoder_layers_per_tick_ = te_streamed
+                ? kTextEncodeStreamedLayersPerTick
+                : kTextEncodeResidentLayersPerTick;
         }
+
+        const bool te_done = text_encoder_state_->step(text_encoder_layers_per_tick_);
+        const size_t total_layers =
+            static_cast<size_t>(std::max(text_encoder_state_->num_layers(), 0));
+        if (!te_done) {
+            const size_t done_layers =
+                static_cast<size_t>(std::max(text_encoder_state_->next_layer(), 0));
+            receipt_.encode_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+            return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_TEXT, false, done_layers, total_layers};
+        }
+
+        auto batch_taps = text_encoder_state_->take_results();
+        pos_qwen_.emplace(std::move(batch_taps[0][0]));
+        if (use_cfg_) {
+            neg_qwen_.emplace(std::move(batch_taps[1][0]));
+            mx::eval(*pos_qwen_, *neg_qwen_);
+        } else {
+            mx::eval(*pos_qwen_);
+        }
+        text_encoder_.check();
+        text_encoder_state_.reset();
         vf::sync_current_thread_streams();
         mx::clear_cache();
 
@@ -2097,7 +2194,7 @@ private:
         }
         receipt_.encode_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
         stage_ = Stage::EncodeConditioner;
-        return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_TEXT, false, 0, num_steps_};
+        return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_TEXT, false, total_layers, total_layers};
     }
 
     VfAnimaRunStep run_encode_conditioner() {
@@ -2136,50 +2233,257 @@ private:
         }
         receipt_.encode_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
         stage_ = Stage::PrepareDit;
-        return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_CONDITIONER, false, 0, num_steps_};
+        return VfAnimaRunStep{VF_ANIMA_STAGE_ENCODE_CONDITIONER, false, 1, 1};
     }
 
     VfAnimaRunStep run_prepare_dit() {
         using Clock = std::chrono::steady_clock;
         const auto t0 = Clock::now();
-        const int lat_h = height_ / 8;
-        const int lat_w = width_ / 8;
-        latents_.emplace(load_initial_noise(
-            noise_file_.empty() ? nullptr : noise_file_.c_str(), seed_, 16, lat_h, lat_w));
-        mx::eval(*latents_);
-        if (dump_) {
-            stage_dump_.emplace("initial_noise", *latents_);
+        if (!prepare_state_) {
+            prepare_state_ = std::make_unique<AnimaPrepareState>();
+        }
+        auto& st = *prepare_state_;
+
+        if (st.phase == AnimaPrepareState::Phase::InitAndLoad) {
+            const int lat_h = height_ / 8;
+            const int lat_w = width_ / 8;
+            latents_.emplace(load_initial_noise(
+                noise_file_.empty() ? nullptr : noise_file_.c_str(), seed_, 16, lat_h, lat_w));
+            mx::eval(*latents_);
+            if (dump_) {
+                stage_dump_.emplace("initial_noise", *latents_);
+            }
+
+            dit_cfg_ = DitConfig{};
+            dit_weights_.emplace(load_dit_weights(transformer_.check(), dit_cfg_));
+            receipt_.dit_layers = dit_cfg_.num_layers;
+            dit_bypasses_.layers.clear();
+            dit_stream_.reset();
+            deferred_dense_.clear();
+            for (const auto& [lora, scale] : loras_) {
+                apply_lora_file(*dit_weights_, lora.check(), scale, LoraDomain::Dit,
+                                &dit_bypasses_, &deferred_dense_);
+            }
+            st.hp = lat_h / dit_cfg_.patch_h;
+            st.wp = lat_w / dit_cfg_.patch_w;
+            rope_.emplace(build_3d_ntk_rope(st.hp, st.wp, dit_cfg_));
+            mx::eval(rope_->cos, rope_->sin);
+
+            st.phase = AnimaPrepareState::Phase::PrecomputeModulations;
+            st.completed_ticks += 1;
+            const size_t rem_mod = ceil_div_layers(dit_cfg_.num_layers, kPrepareModLayersPerTick);
+            const size_t rem_kv = ceil_div_layers(dit_cfg_.num_layers, kPrepareCrossKvLayersPerTick);
+            const size_t total_ticks = st.completed_ticks + rem_mod + rem_kv;
+            receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+            return VfAnimaRunStep{VF_ANIMA_STAGE_PREPARE_DIT, false, st.completed_ticks, total_ticks};
         }
 
-        dit_cfg_ = DitConfig{};
-        Weights dw = load_dit_weights(transformer_.check(), dit_cfg_);
-        receipt_.dit_layers = dit_cfg_.num_layers;
-        dit_bypasses_.layers.clear();
-        dit_stream_.reset();
-        AnimaDeferredDenseLoraMap deferred_dense;
-        for (const auto& [lora, scale] : loras_) {
-            apply_lora_file(dw, lora.check(), scale, LoraDomain::Dit,
-                            &dit_bypasses_, &deferred_dense);
-        }
-        step_modulations_ = precompute_step_modulations(
-            dw, std::span(sigmas_).first(num_steps_), dit_cfg_, dit_bypasses_);
+        auto& dw = *dit_weights_;
+        if (st.phase == AnimaPrepareState::Phase::PrecomputeModulations) {
+            if (!st.mod_initialized) {
+                const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+                    dw.get("blocks.0.self_attn.q_proj.weight"));
+                if (step_modulation_bytes(num_steps_, dit_cfg_, trunk_dtype) >=
+                    adaln_projection_bytes(dw)) {
+                    step_modulations_.clear();
+                    st.mod_initialized = true;
+                    st.phase = AnimaPrepareState::Phase::PrecomputeCrossKv;
+                    st.completed_ticks += 1;
+                    const size_t rem_kv =
+                        ceil_div_layers(dit_cfg_.num_layers, kPrepareCrossKvLayersPerTick);
+                    receipt_.denoise_seconds +=
+                        std::chrono::duration<double>(Clock::now() - t0).count();
+                    return VfAnimaRunStep{
+                        VF_ANIMA_STAGE_PREPARE_DIT, false, st.completed_ticks,
+                        st.completed_ticks + rem_kv};
+                }
+                const auto active_sigmas = std::span(sigmas_).first(num_steps_);
+                st.mod_conds.clear();
+                st.mod_conds.reserve(active_sigmas.size());
+                std::vector<Array> pending;
+                pending.reserve(active_sigmas.size() * 2);
+                for (const float sigma : active_sigmas) {
+                    st.mod_conds.push_back(
+                        compute_timestep_cond(dw, sigma, dit_cfg_, trunk_dtype, &dit_bypasses_));
+                    pending.push_back(st.mod_conds.back().t_lora);
+                    pending.push_back(st.mod_conds.back().silu_et);
+                }
+                mx::eval(pending);
+                erase_projection(dw, dit_bypasses_, "t_embedder.1.linear_1");
+                erase_projection(dw, dit_bypasses_, "t_embedder.1.linear_2");
+                dw.tensors.erase("t_embedding_norm.weight");
+                step_modulations_.assign(num_steps_, StepModulation{});
+                st.mod_next_layer = 0;
+                st.mod_initialized = true;
+            }
 
-        const bool use_sink = anima_sink_enabled();
-        auto [pos_kv, neg_kv] = precompute_cross_kv_and_release(
-            dw, dit_bypasses_, *pos_cond_, use_cfg_ ? &*neg_cond_ : nullptr, dit_cfg_, use_sink);
-        pos_kv_.emplace(std::move(pos_kv));
-        if (neg_kv.has_value()) {
-            neg_kv_.emplace(std::move(*neg_kv));
-        } else {
-            neg_kv_.reset();
+            const int end_layer =
+                std::min(st.mod_next_layer + kPrepareModLayersPerTick, dit_cfg_.num_layers);
+            std::vector<Array> pending;
+            for (int i = st.mod_next_layer; i < end_layer; ++i) {
+                pending.clear();
+                for (size_t k = 0; k < step_modulations_.size(); ++k) {
+                    step_modulations_[k].blocks.push_back(compute_block_modulation(
+                        dw, st.mod_conds[k], i, dit_cfg_.hidden_size, &dit_bypasses_));
+                    const auto& block = step_modulations_[k].blocks.back();
+                    for (const auto* triple : {&block.self_attn, &block.cross_attn, &block.mlp}) {
+                        pending.insert(pending.end(), {triple->shift, triple->scale, triple->gate});
+                    }
+                }
+                mx::eval(pending);
+                const std::string prefix = "blocks." + std::to_string(i) + ".adaln_modulation_";
+                for (const char* part : {"self_attn", "cross_attn", "mlp"}) {
+                    erase_projection(dw, dit_bypasses_, prefix + part + ".1");
+                    erase_projection(dw, dit_bypasses_, prefix + part + ".2");
+                }
+            }
+            st.mod_next_layer = end_layer;
+
+            if (st.mod_next_layer >= dit_cfg_.num_layers) {
+                pending.clear();
+                for (size_t k = 0; k < step_modulations_.size(); ++k) {
+                    std::tie(step_modulations_[k].final_scale, step_modulations_[k].final_shift) =
+                        compute_final_scale_shift(
+                            dw, st.mod_conds[k], dit_cfg_.hidden_size, &dit_bypasses_);
+                    pending.insert(pending.end(),
+                                   {step_modulations_[k].final_scale,
+                                    step_modulations_[k].final_shift});
+                }
+                mx::eval(pending);
+                erase_projection(dw, dit_bypasses_, "final_layer.adaln_modulation.1");
+                erase_projection(dw, dit_bypasses_, "final_layer.adaln_modulation.2");
+                st.mod_conds.clear();
+                st.phase = AnimaPrepareState::Phase::PrecomputeCrossKv;
+            }
+            mx::clear_cache();
+
+            st.completed_ticks += 1;
+            const size_t rem_mod = st.mod_next_layer < dit_cfg_.num_layers
+                ? ceil_div_layers(dit_cfg_.num_layers - st.mod_next_layer, kPrepareModLayersPerTick)
+                : 0;
+            const size_t rem_kv = ceil_div_layers(dit_cfg_.num_layers, kPrepareCrossKvLayersPerTick);
+            const size_t total_ticks = st.completed_ticks + rem_mod + rem_kv;
+            receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+            return VfAnimaRunStep{VF_ANIMA_STAGE_PREPARE_DIT, false, st.completed_ticks, total_ticks};
         }
+
+        // Phase::PrecomputeCrossKv
+        if (!st.kv_initialized) {
+            const bool use_sink = anima_sink_enabled();
+            const auto trunk_dtype = vf::image_proj::infer_activation_dtype(
+                dw.get("blocks.0.cross_attn.k_proj.weight"));
+            auto prepare_ctx = [&](const Array& context_valid, CrossKvCache& cache) -> Array {
+                const int t_valid = context_valid.shape(0);
+                cache.valid_tokens = t_valid;
+                cache.use_sink = use_sink;
+                Array ctx = context_valid.dtype() == trunk_dtype
+                    ? context_valid
+                    : mx::astype(context_valid, trunk_dtype);
+                const int pad_needed = std::max(0, dit_cfg_.context_pad_len - t_valid);
+                if (use_sink) {
+                    cache.pad_tokens = pad_needed;
+                } else {
+                    cache.pad_tokens = 0;
+                    if (pad_needed > 0) {
+                        const auto zeros =
+                            mx::zeros({pad_needed, context_valid.shape(1)}, trunk_dtype);
+                        ctx = mx::concatenate({ctx, zeros}, 0);
+                    }
+                }
+                cache.layers.resize(static_cast<size_t>(dit_cfg_.num_layers));
+                return ctx;
+            };
+
+            pos_kv_.emplace();
+            st.pos_ctx.emplace(prepare_ctx(*pos_cond_, *pos_kv_));
+            if (use_cfg_) {
+                neg_kv_.emplace();
+                st.neg_ctx.emplace(prepare_ctx(*neg_cond_, *neg_kv_));
+            } else {
+                neg_kv_.reset();
+                st.neg_ctx.reset();
+            }
+
+            bool any_convrot = false;
+            for (int i = 0; i < dit_cfg_.num_layers; ++i) {
+                const std::string blk = "blocks." + std::to_string(i);
+                if (vf::image_proj::is_int8_convrot_layer(dw, blk + ".cross_attn.k_proj") ||
+                    vf::image_proj::is_int8_convrot_layer(dw, blk + ".cross_attn.v_proj")) {
+                    any_convrot = true;
+                    break;
+                }
+            }
+            if (any_convrot) {
+                st.pos_ctx_qx = vf::image_proj::rotate_quantize_h256(*st.pos_ctx);
+                if (st.neg_ctx.has_value()) {
+                    st.neg_ctx_qx = vf::image_proj::rotate_quantize_h256(*st.neg_ctx);
+                }
+            }
+            st.pos_t_ctx = st.pos_ctx->shape(0);
+            st.neg_t_ctx = st.neg_ctx.has_value() ? st.neg_ctx->shape(0) : 0;
+            st.kv_next_layer = 0;
+            st.kv_initialized = true;
+        }
+
+        const int h = dit_cfg_.num_heads;
+        const int dh = dit_cfg_.head_dim;
+        const auto* pos_qx_ptr = st.pos_ctx_qx ? &*st.pos_ctx_qx : nullptr;
+        const auto* neg_qx_ptr = st.neg_ctx_qx ? &*st.neg_ctx_qx : nullptr;
+        const auto* bp_ptr = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
+        auto project_layer = [&](const Array& ctx,
+                                 const vf::image_proj::RotatedQuantActivation* qx,
+                                 int t_ctx, const std::string& blk, CrossKvLayer& out) {
+            const std::string k_key = blk + ".cross_attn.k_proj";
+            const std::string v_key = blk + ".cross_attn.v_proj";
+            auto k = mx::reshape(
+                vf::image_proj::linear_auto_shared(ctx, qx, dw, k_key, bypasses_for(bp_ptr, k_key)),
+                {t_ctx, h, dh});
+            k = mx::fast::rms_norm(k, dw.get(blk + ".cross_attn.k_norm.weight"), dit_cfg_.norm_eps);
+            const auto v = mx::reshape(
+                vf::image_proj::linear_auto_shared(ctx, qx, dw, v_key, bypasses_for(bp_ptr, v_key)),
+                {t_ctx, h, dh});
+            auto k_t = mx::transpose(mx::expand_dims(k, 0), {0, 2, 1, 3});
+            auto v_t = mx::transpose(mx::expand_dims(v, 0), {0, 2, 1, 3});
+            out.k = k_t.dtype() == mx::float32 ? std::move(k_t) : mx::astype(k_t, mx::float32);
+            out.v = v_t.dtype() == mx::float32 ? std::move(v_t) : mx::astype(v_t, mx::float32);
+        };
+
+        const int end_layer =
+            std::min(st.kv_next_layer + kPrepareCrossKvLayersPerTick, dit_cfg_.num_layers);
+        for (int i = st.kv_next_layer; i < end_layer; ++i) {
+            const std::string blk = "blocks." + std::to_string(i);
+            auto& pos_layer = pos_kv_->layers[static_cast<size_t>(i)];
+            project_layer(*st.pos_ctx, pos_qx_ptr, st.pos_t_ctx, blk, pos_layer);
+            if (neg_kv_.has_value()) {
+                auto& neg_layer = neg_kv_->layers[static_cast<size_t>(i)];
+                project_layer(*st.neg_ctx, neg_qx_ptr, st.neg_t_ctx, blk, neg_layer);
+                mx::eval(pos_layer.k, pos_layer.v, neg_layer.k, neg_layer.v);
+            } else {
+                mx::eval(pos_layer.k, pos_layer.v);
+            }
+            erase_projection(dw, dit_bypasses_, blk + ".cross_attn.k_proj");
+            erase_projection(dw, dit_bypasses_, blk + ".cross_attn.v_proj");
+            dw.tensors.erase(blk + ".cross_attn.k_norm.weight");
+        }
+        st.kv_next_layer = end_layer;
+
+        if (st.kv_next_layer < dit_cfg_.num_layers) {
+            mx::clear_cache();
+            st.completed_ticks += 1;
+            const size_t rem_kv =
+                ceil_div_layers(dit_cfg_.num_layers - st.kv_next_layer, kPrepareCrossKvLayersPerTick);
+            receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+            return VfAnimaRunStep{
+                VF_ANIMA_STAGE_PREPARE_DIT, false, st.completed_ticks, st.completed_ticks + rem_kv};
+        }
+
+        // Final PrepareDit tick: release conditioner outputs, plan residency, and split streamed suffix.
+        st.pos_ctx.reset();
+        st.neg_ctx.reset();
+        st.pos_ctx_qx.reset();
+        st.neg_ctx_qx.reset();
         pos_cond_.reset();
         neg_cond_.reset();
-
-        const int hp = lat_h / dit_cfg_.patch_h;
-        const int wp = lat_w / dit_cfg_.patch_w;
-        rope_.emplace(build_3d_ntk_rope(hp, wp, dit_cfg_));
-        mx::eval(rope_->cos, rope_->sin);
 
         size_t extra_resident_bytes = sat_add(rope_->cos.nbytes(), rope_->sin.nbytes());
         auto add_kv_bytes = [&](const CrossKvCache& kv) {
@@ -2204,31 +2508,153 @@ private:
                 }
             }
         }
-        const size_t act_bytes = anima_dit_activation_bytes(hp * wp, dit_cfg_);
+        const size_t act_bytes = anima_dit_activation_bytes(st.hp * st.wp, dit_cfg_);
         const auto* dit_bp = dit_bypasses_.empty() ? nullptr : &dit_bypasses_;
-        const auto* def_ptr = deferred_dense.empty() ? nullptr : &deferred_dense;
+        const auto* def_ptr = deferred_dense_.empty() ? nullptr : &deferred_dense_;
         const int resident_layers = resolve_anima_resident_layers(
             dw, dit_cfg_, act_bytes, def_ptr, dit_bp, extra_resident_bytes);
-        auto stream = split_anima_streamed_layers(dw, dit_cfg_, resident_layers, &deferred_dense);
+        auto stream = split_anima_streamed_layers(
+            dw, dit_cfg_, resident_layers, &deferred_dense_, /*merge_resident_loras=*/false);
         if (stream.resident_layers < dit_cfg_.num_layers) {
             dit_stream_.emplace(std::move(stream));
+        } else {
+            dit_stream_.reset();
         }
-
-        transformer_.check();
-        for (const auto& [lora, scale] : loras_) {
-            lora.check();
-        }
-        dit_weights_.emplace(std::move(dw));
+        resident_dit_layers_ = resident_layers;
         denoise_step_index_ = 0;
         prev_d1_.reset();
         prev_d2_.reset();
+
+        const size_t final_ticks = st.completed_ticks + 1;
+        prepare_state_.reset();
+        warm_state_ = std::make_unique<AnimaWarmState>();
+        warm_state_->resident_layers = resident_dit_layers_;
+        warm_state_->next_layer = 0;
+        warm_state_->prefetched_layer = -1;
+        warm_state_->non_block_warmed = false;
 
         vf::sync_current_thread_streams();
         mx::clear_cache();
 
         receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
-        stage_ = Stage::DenoiseStep;
-        return VfAnimaRunStep{VF_ANIMA_STAGE_PREPARE_DIT, false, 0, num_steps_};
+        stage_ = Stage::WarmResidentDit;
+        return VfAnimaRunStep{VF_ANIMA_STAGE_PREPARE_DIT, false, final_ticks, final_ticks};
+    }
+
+    VfAnimaRunStep run_warm_resident_dit() {
+        using Clock = std::chrono::steady_clock;
+        const auto t0 = Clock::now();
+        if (!warm_state_) {
+            warm_state_ = std::make_unique<AnimaWarmState>();
+            warm_state_->resident_layers = resident_dit_layers_;
+        }
+        auto& st = *warm_state_;
+        auto& dw = *dit_weights_;
+
+        auto warm_non_block_weights = [&]() {
+            if (st.non_block_warmed) {
+                return;
+            }
+            std::vector<std::string> keys;
+            for (const auto& [key, value] : dw.tensors) {
+                if (!starts_with(key, "blocks.") && !value.is_available()) {
+                    keys.push_back(key);
+                }
+            }
+            if (!keys.empty()) {
+                std::sort(keys.begin(), keys.end());
+                std::vector<Array> pending;
+                pending.reserve(keys.size());
+                for (const auto& key : keys) {
+                    pending.push_back(dw.get(key));
+                }
+                mx::eval(pending);
+            }
+            st.non_block_warmed = true;
+        };
+
+        auto finish_warm = [&]() {
+            deferred_dense_.clear();
+            transformer_.check();
+            for (const auto& [lora, scale] : loras_) {
+                lora.check();
+            }
+            vf::sync_current_thread_streams();
+            mx::clear_cache();
+            warm_state_.reset();
+            stage_ = Stage::DenoiseStep;
+        };
+
+        if (st.resident_layers == 0) {
+            warm_non_block_weights();
+            finish_warm();
+            receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+            return VfAnimaRunStep{VF_ANIMA_STAGE_WARM_RESIDENT_DIT, false, 0, 0};
+        }
+
+        const int end_layer =
+            std::min(st.next_layer + kWarmResidentLayersPerTick, st.resident_layers);
+        for (int layer = st.next_layer; layer < end_layer; ++layer) {
+            if (layer == 0) {
+                warm_non_block_weights();
+            }
+            const std::string prefix = "blocks." + std::to_string(layer) + ".";
+            std::vector<std::string> layer_keys;
+            for (const auto& [key, _] : dw.tensors) {
+                if (starts_with(key, prefix)) {
+                    layer_keys.push_back(key);
+                }
+            }
+            std::sort(layer_keys.begin(), layer_keys.end());
+
+            std::vector<Array> pending;
+            pending.reserve(layer_keys.size());
+            for (const auto& key : layer_keys) {
+                if (auto it = deferred_dense_.find(key);
+                    it != deferred_dense_.end() && !it->second.empty()) {
+                    Array merged = apply_dense_lora_chain(dw.get(key), it->second);
+                    mx::eval(merged);
+                    dw.tensors.insert_or_assign(key, std::move(merged));
+                    deferred_dense_.erase(it);
+                } else {
+                    const auto& tensor = dw.get(key);
+                    if (!tensor.is_available()) {
+                        pending.push_back(tensor);
+                    }
+                }
+            }
+            if (!pending.empty()) {
+                mx::eval(pending);
+            }
+            mx::clear_cache();
+        }
+        st.next_layer = end_layer;
+
+        // Prefetch at most one upcoming resident layer without overlapping deferred LoRA merges.
+        if (st.next_layer < st.resident_layers && st.prefetched_layer < st.next_layer) {
+            const std::string next_prefix = "blocks." + std::to_string(st.next_layer) + ".";
+            std::vector<Array> prefetch;
+            for (const auto& [key, value] : dw.tensors) {
+                if (starts_with(key, next_prefix) &&
+                    !value.is_available() &&
+                    deferred_dense_.find(key) == deferred_dense_.end()) {
+                    prefetch.push_back(value);
+                }
+            }
+            if (!prefetch.empty()) {
+                vf::async_eval(std::move(prefetch));
+            }
+            st.prefetched_layer = st.next_layer;
+        }
+
+        const size_t done_layers = static_cast<size_t>(st.next_layer);
+        const size_t total_layers = static_cast<size_t>(st.resident_layers);
+        if (st.next_layer >= st.resident_layers) {
+            finish_warm();
+        }
+        receipt_.denoise_seconds += std::chrono::duration<double>(Clock::now() - t0).count();
+        return VfAnimaRunStep{
+            VF_ANIMA_STAGE_WARM_RESIDENT_DIT, false, done_layers, total_layers};
     }
 
     VfAnimaRunStep run_denoise_step() {
@@ -2413,9 +2839,16 @@ private:
 
     Stage stage_ = Stage::EncodeText;
     size_t denoise_step_index_ = 0;
+    int resident_dit_layers_ = 0;
+    int text_encoder_layers_per_tick_ = kTextEncodeResidentLayersPerTick;
     bool started_ = false;
     std::chrono::steady_clock::time_point started_at_{};
     VfAnimaReceipt receipt_{};
+
+    std::unique_ptr<vf::image_text::Qwen3BatchEncoder> text_encoder_state_;
+    std::unique_ptr<AnimaPrepareState> prepare_state_;
+    std::unique_ptr<AnimaWarmState> warm_state_;
+    AnimaDeferredDenseLoraMap deferred_dense_;
 
     std::optional<Array> pos_qwen_;
     std::optional<Array> neg_qwen_;
@@ -2927,7 +3360,8 @@ int resolve_anima_resident_layers(const Weights& w, const DitConfig& cfg,
 
 AnimaDitLayerStream split_anima_streamed_layers(
     Weights& w, const DitConfig& cfg, int resident_layers,
-    AnimaDeferredDenseLoraMap* deferred_dense) {
+    AnimaDeferredDenseLoraMap* deferred_dense,
+    bool merge_resident_loras) {
     if (cfg.num_layers < 0 || resident_layers < 0 || resident_layers > cfg.num_layers) {
         throw std::invalid_argument("Anima resident DiT layer count out of range");
     }
@@ -2954,21 +3388,30 @@ AnimaDitLayerStream split_anima_streamed_layers(
     }
 
     if (deferred_dense != nullptr) {
-        for (auto& [key, entries] : *deferred_dense) {
+        for (auto it = deferred_dense->begin(); it != deferred_dense->end();) {
+            auto& entries = it->second;
             if (entries.empty()) {
+                it = deferred_dense->erase(it);
                 continue;
             }
+            const std::string& key = it->first;
             const int layer = parse_streamable_anima_block_weight(key, cfg.num_layers);
             if (layer >= resident_layers && layer < cfg.num_layers && !w.has(key)) {
                 stream.block_dense_loras[static_cast<size_t>(layer)].emplace(
                     key, std::move(entries));
-            } else if (w.has(key)) {
+                it = deferred_dense->erase(it);
+            } else if (merge_resident_loras && w.has(key)) {
                 Array merged = apply_dense_lora_chain(w.get(key), entries);
                 mx::eval(merged);
                 w.tensors.insert_or_assign(key, std::move(merged));
+                it = deferred_dense->erase(it);
+            } else {
+                ++it;
             }
         }
-        deferred_dense->clear();
+        if (merge_resident_loras) {
+            deferred_dense->clear();
+        }
     }
 
     mx::clear_cache();
