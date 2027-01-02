@@ -1874,6 +1874,19 @@ impl TextModel {
         until: Option<PrefillUntil<'_>>,
         sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
     ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
+        self.prefill_cohort_until_sampled_with_cap(sessions, order, until, sampling, None)
+    }
+
+    /// Like [`Self::prefill_cohort_until_sampled`], with an optional per-lane chunk cap applied
+    /// on non-yieldable certified-default lanes while decode lanes wait.
+    pub(crate) fn prefill_cohort_until_sampled_with_cap(
+        &self,
+        sessions: &mut [&mut TextSession<'_>],
+        order: CohortOrder,
+        until: Option<PrefillUntil<'_>>,
+        sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
+        max_segment_cap: Option<usize>,
+    ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
         self.validate_prefill_cohort(sessions)?;
         if let Some(sampling) = sampling {
             if sampling.len() != sessions.len() {
@@ -1888,7 +1901,7 @@ impl TextModel {
         }
         let exact = |s: &TextSession<'_>| s.precision_mode == PrecisionMode::Exact;
         if sessions.len() == 1 || !sessions.iter().any(|s| exact(s)) {
-            return self.prefill_cohort_lanes(sessions, order, until, sampling);
+            return self.prefill_cohort_lanes(sessions, order, until, sampling, max_segment_cap);
         }
         let run: Vec<usize> = if exact(sessions[0]) {
             vec![0]
@@ -1904,7 +1917,13 @@ impl TextModel {
             .filter(|(lane, _)| run.contains(lane))
             .map(|(_, session)| &mut **session)
             .collect();
-        let Some(ran) = self.prefill_cohort_lanes(&mut group, order, until, filtered_sampling.as_deref())? else {
+        let Some(ran) = self.prefill_cohort_lanes(
+            &mut group,
+            order,
+            until,
+            filtered_sampling.as_deref(),
+            max_segment_cap,
+        )? else {
             return Ok(None);
         };
         let mut outcomes = vec![CohortPrefill::default(); sessions.len()];
@@ -1936,6 +1955,7 @@ impl TextModel {
         &self,
         sessions: &[&TextSession<'_>],
         order: CohortOrder,
+        max_segment_cap: Option<usize>,
     ) -> Result<(Vec<(usize, std::ops::Range<usize>)>, usize), TextError> {
         let (rounds, rows, max_segment) = match self.kind() {
             ModelKind::DeepSeek41 => {
@@ -1977,6 +1997,18 @@ impl TextModel {
             ModelKind::Moss => unreachable!("MOSS has no text sessions"),
             ModelKind::NemoChonk => (1, 4096, 1024),
         };
+        let all_certified = sessions
+            .iter()
+            .all(|s| !s.has_media_prefill() && s.precision_mode.allows_certified_defaults());
+        let (rounds, rows, max_segment) = concurrent_cohort_limits(
+            self.kind(),
+            sessions.len(),
+            rounds,
+            rows,
+            max_segment,
+            all_certified,
+            max_segment_cap,
+        );
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         let mut layout = if order == CohortOrder::Fair {
             fair_cohort_layout(self.kind, &pending, rounds, rows, max_segment, self.is_flash_next())
@@ -2013,7 +2045,18 @@ impl TextModel {
         sessions: &[&TextSession<'_>],
         order: CohortOrder,
     ) -> Result<Vec<usize>, TextError> {
-        let (layout, _) = self.cohort_layout_for_sessions(sessions, order)?;
+        self.plan_cohort_lane_rows_with_cap(sessions, order, None)
+    }
+
+    /// Compute the exact total rows each session in `sessions` will append during the next
+    /// cohort step under `order` and an optional concurrent chunk cap.
+    pub(crate) fn plan_cohort_lane_rows_with_cap(
+        &self,
+        sessions: &[&TextSession<'_>],
+        order: CohortOrder,
+        max_segment_cap: Option<usize>,
+    ) -> Result<Vec<usize>, TextError> {
+        let (layout, _) = self.cohort_layout_for_sessions(sessions, order, max_segment_cap)?;
         let mut added = vec![0usize; sessions.len()];
         for (lane, range) in layout {
             if let Some(slot) = added.get_mut(lane) {
@@ -2029,6 +2072,7 @@ impl TextModel {
         order: CohortOrder,
         mut until: Option<PrefillUntil<'_>>,
         sampling: Option<&[(&SamplingSpec, Option<&[u32]>)]>,
+        max_segment_cap: Option<usize>,
     ) -> Result<Option<Vec<CohortPrefill>>, TextError> {
         let resumed = until.as_ref().is_some_and(|until| until.pause.is_active());
         if let Some(until) = until.as_ref().filter(|_| resumed)
@@ -2039,7 +2083,7 @@ impl TextModel {
         let plan = sessions.first().ok_or_else(|| TextError::other("empty prefill cohort".into()))?.plan;
         let (mut layout, max_segment) = {
             let session_refs: Vec<&TextSession<'_>> = sessions.iter().map(|s| &**s).collect();
-            self.cohort_layout_for_sessions(&session_refs, order)?
+            self.cohort_layout_for_sessions(&session_refs, order, max_segment_cap)?
         };
         let pending: Vec<_> = sessions.iter().map(|s| s.pending_prefill.as_ref().unwrap()).collect();
         if let Some(until) = until.as_mut().filter(|_| resumed) {
@@ -6130,6 +6174,94 @@ pub struct QsaPagedStats {
 /// Tokens per snapshot block. It equals the context store's aligned attention block.
 pub const SNAPSHOT_BLOCK: usize = 256;
 
+/// Maximum single-step prefill chunk per lane on non-yieldable models while decode lanes wait.
+/// Multiple of `SNAPSHOT_BLOCK` (256) so incremental KV block reuse stays intact.
+pub const CONCURRENT_PREFILL_CHUNK_CAP: usize = 1024;
+
+std::thread_local! {
+    static CONCURRENT_PREFILL_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn current_concurrent_prefill_cap() -> Option<usize> {
+    CONCURRENT_PREFILL_CAP.with(std::cell::Cell::get)
+}
+
+pub(crate) fn with_concurrent_prefill_cap<T>(cap: Option<usize>, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<usize>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            CONCURRENT_PREFILL_CAP.with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = CONCURRENT_PREFILL_CAP.with(|cell| cell.replace(cap));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn lone_natural_chunk_end(
+    p: &TextPrefill,
+    start: usize,
+    mode: PrecisionMode,
+    deepseek_rows: Option<usize>,
+) -> usize {
+    if let Some(rows) = deepseek_rows.filter(|_| !p.multimodal) {
+        return p.deepseek_chunk(start, rows).end;
+    }
+    if !p.multimodal && mode.allows_certified_defaults() {
+        let end = match p.schedule {
+            PrefillChunks::Full(width) if width > 0 => {
+                ((start / width) + 1).saturating_mul(width).min(p.tokens.len())
+            }
+            _ => p.schedule.end(start, p.tokens.len()),
+        };
+        return end.min(p.segment_end(start));
+    }
+    p.schedule.end(start, p.tokens.len())
+}
+
+fn concurrent_lone_chunk_end(
+    kind: ModelKind,
+    mode: PrecisionMode,
+    multimodal: bool,
+    cursor: usize,
+    natural_end: usize,
+    max_chunk_rows: Option<usize>,
+) -> (usize, bool) {
+    let Some(cap) = max_chunk_rows else {
+        return (natural_end, false);
+    };
+    if cap == 0
+        || kind == ModelKind::DeepSeek41
+        || multimodal
+        || !mode.allows_certified_defaults()
+    {
+        return (natural_end, false);
+    }
+    let capped_end = natural_end.min(cursor.saturating_add(cap));
+    (capped_end, capped_end < natural_end)
+}
+
+fn concurrent_cohort_limits(
+    kind: ModelKind,
+    lanes: usize,
+    rounds: usize,
+    rows: usize,
+    max_segment: usize,
+    all_certified: bool,
+    max_segment_cap: Option<usize>,
+) -> (usize, usize, usize) {
+    let Some(cap) = max_segment_cap.filter(|&cap| {
+        cap > 0 && kind != ModelKind::DeepSeek41 && all_certified
+    }) else {
+        return (rounds, rows, max_segment);
+    };
+    let max_segment = max_segment.min(cap);
+    let max_rows = cap.saturating_mul(lanes.clamp(1, 2));
+    let rows = rows.min(max_rows);
+    let rounds = rounds.min((rows / max_segment).max(1));
+    (rounds, rows, max_segment)
+}
+
 /// One record of a session snapshot, as [`TextSession::export_snapshot`] emits it.
 #[derive(Clone, Copy, Debug)]
 pub enum SnapshotRecord<'a> {
@@ -7382,7 +7514,13 @@ impl TextSession<'_> {
 
     /// Return the size of the next scheduled text prefill chunk.
     pub fn next_prefill_chunk_tokens(&self) -> Option<usize> {
-        self.next_prefill_chunk().map(|(rows, _)| rows)
+        self.next_prefill_chunk_tokens_with_cap(None)
+    }
+
+    pub(crate) fn next_prefill_chunk_tokens_with_cap(&self, max_chunk_rows: Option<usize>) -> Option<usize> {
+        let p = self.pending_prefill.as_ref()?;
+        let (end, _) = self.lone_chunk_end_with_cap(p, max_chunk_rows);
+        Some(end - p.cursor)
     }
 
     /// Remaining prompt tokens before this session completes prefill (`0` once ready).
@@ -7403,10 +7541,26 @@ impl TextSession<'_> {
 
     /// Where the next chunk of `p` ends when this session prefills alone.
     fn lone_chunk_end(&self, p: &TextPrefill) -> usize {
-        match &self.model.deepseek_engram {
-            Some(engram) if !p.multimodal => p.deepseek_chunk(p.cursor, engram.rows_per_lane(1)).end,
-            _ => p.schedule.end(p.cursor, p.tokens.len()),
-        }
+        let deepseek_rows = self.model.deepseek_engram.as_ref().map(|e| e.rows_per_lane(1));
+        lone_natural_chunk_end(p, p.cursor, self.precision_mode, deepseek_rows)
+    }
+
+    fn lone_chunk_end_with_cap(&self, p: &TextPrefill, max_chunk_rows: Option<usize>) -> (usize, bool) {
+        let natural_end = self.lone_chunk_end(p);
+        let (end, cap_truncated) = concurrent_lone_chunk_end(
+            self.model.kind,
+            self.precision_mode,
+            p.multimodal,
+            p.cursor,
+            natural_end,
+            max_chunk_rows,
+        );
+        let schedule_end = p.schedule.end(p.cursor, p.tokens.len());
+        let realigned_or_stopped = !p.multimodal
+            && self.precision_mode.allows_certified_defaults()
+            && self.model.kind != ModelKind::DeepSeek41
+            && end < schedule_end;
+        (end, cap_truncated || realigned_or_stopped)
     }
 
     fn kv_limits(&self, current: usize) -> Option<(usize, usize)> {
@@ -7451,24 +7605,36 @@ impl TextSession<'_> {
     }
 
     fn prefill_step_readout(&mut self, margin: Option<&mut f32>) -> Result<Option<u32>, TextError> {
+        self.prefill_step_readout_with_cap(margin, None).map(|(seed, _, _)| seed)
+    }
+
+    fn prefill_step_readout_with_cap(
+        &mut self,
+        margin: Option<&mut f32>,
+        max_chunk_rows: Option<usize>,
+    ) -> Result<(Option<u32>, usize, bool), TextError> {
         let needs_margin = margin.is_some() && self.pending_prefill.as_ref().is_some_and(|p| {
-            self.lone_chunk_end(p) == p.tokens.len()
+            self.lone_chunk_end_with_cap(p, max_chunk_rows).0 == p.tokens.len()
         });
         if self.model.kind == ModelKind::DeepSeek41 && !needs_margin && !self.has_media_prefill() {
             if self.pending_prefill.is_none() {
                 return Err(TextError::other("no text prefill is in progress".into()));
             }
-            return self.model.prefill_cohort_with_order(&mut [self], CohortOrder::LongestRemaining).map(|outcomes| outcomes[0].seed);
+            return self
+                .model
+                .prefill_cohort_with_order(&mut [self], CohortOrder::LongestRemaining)
+                .map(|outcomes| (outcomes[0].seed, outcomes[0].chunks.iter().sum(), false));
         }
         let mut p = self.pending_prefill.take()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?;
         let multimodal = p.multimodal;
-        let end = self.lone_chunk_end(&p);
+        let (end, capped) = self.lone_chunk_end_with_cap(&p, max_chunk_rows);
         if let Err(err) = self.probe_kv_growth(p.cursor, end) {
             self.pending_prefill = Some(p);
             return Err(err);
         }
         let complete = end == p.tokens.len();
+        let rows = end - p.cursor;
         let tokens = &p.tokens[p.cursor..end];
         let positions = &p.positions[p.cursor..end];
         let mode = if self.model.is_flash_next() && !multimodal && p.schedule.qwen4_grouped()
@@ -7483,7 +7649,15 @@ impl TextSession<'_> {
         let _inkling2_remaining = (self.model.kind == ModelKind::Inkling2 && remaining > 0)
             .then(|| inkling2_runtime::PrefillRemainingGuard::single(remaining));
         let _ple_lookahead = (self.model.is_flash_next() && !multimodal && !complete).then(|| {
-            let next_end = p.schedule.end(end, p.tokens.len());
+            let next_natural = lone_natural_chunk_end(&p, end, self.precision_mode, None);
+            let (next_end, _) = concurrent_lone_chunk_end(
+                self.model.kind,
+                self.precision_mode,
+                multimodal,
+                end,
+                next_natural,
+                max_chunk_rows,
+            );
             PlePrefillLookaheadGuard::single(&p.tokens[end..next_end])
         });
         let chunk_spans: Vec<NativeSpan> = p
@@ -7514,13 +7688,13 @@ impl TextSession<'_> {
         drop(_ple_lookahead);
         if complete {
             self.complete_prefill(end, p.next_position);
-            Ok(Some(token))
+            Ok((Some(token), rows, capped))
         } else {
             p.cursor = end;
             // Release Arc<ImageEmbedding> references for any image whose last chunk just completed.
             p.vision_spans.retain(|span| span.offset + span.rows > end);
             self.pending_prefill = Some(p);
-            Ok(None)
+            Ok((None, rows, capped))
         }
     }
 
@@ -7731,13 +7905,24 @@ impl TextSession<'_> {
     pub fn prefill_step_sampled(
         &mut self, spec: &SamplingSpec, mask: Option<&[u32]>,
     ) -> Result<Option<u32>, TextError> {
+        self.prefill_step_sampled_with_cap(spec, mask, None).map(|(seed, _, _)| seed)
+    }
+
+    fn prefill_step_sampled_with_cap(
+        &mut self,
+        spec: &SamplingSpec,
+        mask: Option<&[u32]>,
+        max_chunk_rows: Option<usize>,
+    ) -> Result<(Option<u32>, usize, bool), TextError> {
         if spec.temperature <= 0.0 && mask.is_none() {
-            return self.prefill_step_greedy();
+            return self.prefill_step_readout_with_cap(None, max_chunk_rows);
         }
         let abs_pos = self.pending_prefill.as_ref()
             .ok_or_else(|| TextError::other("no text prefill is in progress".into()))?
             .tokens.len() as u64;
-        self.with_sampling(spec, abs_pos, mask, false, |session| session.prefill_step_readout(None))
+        self.with_sampling(spec, abs_pos, mask, false, |session| {
+            session.prefill_step_readout_with_cap(None, max_chunk_rows)
+        })
     }
 
     /// Like [`Self::prefill_step_sampled`], with a chunk that `until` can stop between two layers.
@@ -7745,15 +7930,33 @@ impl TextSession<'_> {
     pub fn prefill_step_until(
         &mut self, spec: &SamplingSpec, mask: Option<&[u32]>, until: PrefillUntil<'_>,
     ) -> Result<Option<Option<u32>>, TextError> {
+        self.prefill_step_until_capped(spec, mask, until, None)
+            .map(|outcome| outcome.map(|outcome| outcome.seed))
+    }
+
+    /// Like [`Self::prefill_step_until`], optionally capping non-yieldable certified-default
+    /// chunks to `max_chunk_rows` and reporting capped steps in [`CohortPrefill::chunks`].
+    pub(crate) fn prefill_step_until_capped(
+        &mut self,
+        spec: &SamplingSpec,
+        mask: Option<&[u32]>,
+        until: PrefillUntil<'_>,
+        max_chunk_rows: Option<usize>,
+    ) -> Result<Option<CohortPrefill>, TextError> {
         let Some(pending) = self.pending_prefill.as_ref()
             .filter(|_| self.model.kind == ModelKind::DeepSeek41 && !self.has_media_prefill())
         else {
-            return self.prefill_step_sampled(spec, mask).map(Some);
+            let (seed, rows, capped) = self.prefill_step_sampled_with_cap(spec, mask, max_chunk_rows)?;
+            let chunks = if capped { vec![rows] } else { Vec::new() };
+            return Ok(Some(CohortPrefill { chunks, seed }));
         };
         let abs_pos = pending.tokens.len() as u64;
         let step = |session: &mut Self| {
             session.model.prefill_cohort_until(&mut [session], CohortOrder::LongestRemaining, Some(until))
-                .map(|outcomes| outcomes.map(|outcomes| outcomes[0].seed))
+                .map(|outcomes| outcomes.map(|outcomes| CohortPrefill {
+                    chunks: Vec::new(),
+                    seed: outcomes[0].seed,
+                }))
         };
         if spec.temperature <= 0.0 && mask.is_none() {
             step(self)
@@ -13168,6 +13371,180 @@ mod tests {
         assert_eq!(
             cohort_layout_with_max(&small.each_ref(), 1, 4096, 4096, false),
             [(0, 0..1024), (1, 0..1024), (2, 0..1024), (3, 0..1024)],
+        );
+    }
+
+    #[test]
+    fn concurrent_prefill_caps_non_exact_chunk_and_cohort_without_affecting_exact_or_solo() {
+        for (kind, natural_chunk) in [
+            (ModelKind::FlashNext, 8192usize),
+            (ModelKind::Qwen4Moe35B, 4096),
+            (ModelKind::Bailing, 4096),
+            (ModelKind::Inkling2, 2048),
+            (ModelKind::NemoChonk, 2048),
+        ] {
+            let prompt = pending_prompt(16 * 1024, natural_chunk);
+            let natural_end = prompt.schedule.end(0, prompt.tokens.len());
+            assert_eq!(natural_end, natural_chunk);
+
+            // Solo prefill (both == false, cap == None) keeps full schedule width.
+            let (solo_end, solo_capped) = concurrent_lone_chunk_end(
+                kind,
+                PrecisionMode::Auto,
+                false,
+                0,
+                natural_end,
+                None,
+            );
+            assert_eq!((solo_end, solo_capped), (natural_chunk, false), "{kind:?}");
+
+            // Concurrent Auto caps single-lane chunk to CONCURRENT_PREFILL_CHUNK_CAP (1024).
+            let (auto_end, auto_capped) = concurrent_lone_chunk_end(
+                kind,
+                PrecisionMode::Auto,
+                false,
+                0,
+                natural_end,
+                Some(CONCURRENT_PREFILL_CHUNK_CAP),
+            );
+            assert_eq!(auto_end, CONCURRENT_PREFILL_CHUNK_CAP, "{kind:?}");
+            assert_eq!(auto_end % SNAPSHOT_BLOCK, 0, "{kind:?}");
+            assert!(auto_capped, "{kind:?}");
+
+            // Concurrent Exact never caps and stays on canonical schedule.
+            let (exact_end, exact_capped) = concurrent_lone_chunk_end(
+                kind,
+                PrecisionMode::Exact,
+                false,
+                0,
+                natural_end,
+                Some(CONCURRENT_PREFILL_CHUNK_CAP),
+            );
+            assert_eq!((exact_end, exact_capped), (natural_chunk, false), "{kind:?}");
+
+            // Multimodal lanes keep their original schedule even under concurrency.
+            let (media_end, media_capped) = concurrent_lone_chunk_end(
+                kind,
+                PrecisionMode::Auto,
+                true,
+                0,
+                natural_end,
+                Some(CONCURRENT_PREFILL_CHUNK_CAP),
+            );
+            assert_eq!((media_end, media_capped), (natural_chunk, false), "{kind:?}");
+        }
+
+        // DeepSeek41 already yields mid-layer and is never capped.
+        let (ds_end, ds_capped) = concurrent_lone_chunk_end(
+            ModelKind::DeepSeek41,
+            PrecisionMode::Auto,
+            false,
+            0,
+            4096,
+            Some(CONCURRENT_PREFILL_CHUNK_CAP),
+        );
+        assert_eq!((ds_end, ds_capped), (4096, false));
+
+        // Cohort limits tighten to max_segment <= 1024 and total rows <= 2048 for non-DS41 Auto.
+        for (kind, rounds, rows, max_segment) in [
+            (ModelKind::FlashNext, 1, 8192, 4096),
+            (ModelKind::Bailing, 1, 4096, 2048),
+            (ModelKind::Inkling2, 1, 4096, 2048),
+            (ModelKind::Glm53, 2, 4096, 2048),
+        ] {
+            let (c_rounds, c_rows, c_seg) = concurrent_cohort_limits(
+                kind,
+                2,
+                rounds,
+                rows,
+                max_segment,
+                true,
+                Some(CONCURRENT_PREFILL_CHUNK_CAP),
+            );
+            assert_eq!(c_seg, CONCURRENT_PREFILL_CHUNK_CAP, "{kind:?}");
+            assert_eq!(c_rows, 2 * CONCURRENT_PREFILL_CHUNK_CAP, "{kind:?}");
+            assert_eq!(c_seg % SNAPSHOT_BLOCK, 0, "{kind:?}");
+            assert_eq!(c_rows % SNAPSHOT_BLOCK, 0, "{kind:?}");
+            let prompts = [pending_prompt(8192, max_segment), pending_prompt(8192, max_segment)];
+            let pending = prompts.each_ref();
+            let layout = fair_cohort_layout(kind, &pending, c_rounds, c_rows, c_seg, kind == ModelKind::FlashNext);
+            let total_rows: usize = layout.iter().map(|(_, r)| r.len()).sum();
+            assert!(total_rows <= 2 * CONCURRENT_PREFILL_CHUNK_CAP, "{kind:?}: {layout:?}");
+            assert!(layout.iter().all(|(_, r)| r.len() <= CONCURRENT_PREFILL_CHUNK_CAP), "{kind:?}: {layout:?}");
+
+            // Exact or solo (cap == None) leaves cohort limits unchanged.
+            assert_eq!(
+                concurrent_cohort_limits(kind, 2, rounds, rows, max_segment, false, Some(CONCURRENT_PREFILL_CHUNK_CAP)),
+                (rounds, rows, max_segment),
+                "{kind:?}"
+            );
+            assert_eq!(
+                concurrent_cohort_limits(kind, 2, rounds, rows, max_segment, true, None),
+                (rounds, rows, max_segment),
+                "{kind:?}"
+            );
+        }
+        assert_eq!(
+            concurrent_cohort_limits(ModelKind::DeepSeek41, 2, 1, 4096, 2048, true, Some(CONCURRENT_PREFILL_CHUNK_CAP)),
+            (1, 4096, 2048)
+        );
+    }
+
+    #[test]
+    fn lone_chunk_realigns_to_canonical_grid_and_hits_stop_after_concurrent_cap() {
+        let mut prompt = pending_prompt(16 * 1024, 4096);
+        prompt.stop = Some(2048);
+
+        // Step 1 (both == true): capped at 1024, off canonical 4096 grid.
+        let natural_1 = lone_natural_chunk_end(&prompt, prompt.cursor, PrecisionMode::Auto, None);
+        assert_eq!(natural_1, 2048);
+        let (end_1, cap_1) = concurrent_lone_chunk_end(
+            ModelKind::Bailing,
+            PrecisionMode::Auto,
+            false,
+            prompt.cursor,
+            natural_1,
+            Some(CONCURRENT_PREFILL_CHUNK_CAP),
+        );
+        assert_eq!((end_1, cap_1), (1024, true));
+        prompt.cursor = end_1;
+
+        // Step 2 (both == false): clamps at p.stop (2048) instead of jumping to 5120.
+        let natural_2 = lone_natural_chunk_end(&prompt, prompt.cursor, PrecisionMode::Auto, None);
+        assert_eq!(natural_2, 2048);
+        assert!(natural_2 < prompt.schedule.end(prompt.cursor, prompt.tokens.len()));
+        prompt.cursor = natural_2;
+        prompt.stop = Some(4096);
+
+        // Step 3 (both == false): realigns to canonical 4096 boundary.
+        let natural_3 = lone_natural_chunk_end(&prompt, prompt.cursor, PrecisionMode::Auto, None);
+        assert_eq!(natural_3, 4096);
+        assert!(natural_3 < prompt.schedule.end(prompt.cursor, prompt.tokens.len()));
+        prompt.cursor = natural_3;
+        prompt.stop = None;
+
+        // Subsequent solo steps match canonical 4096 boundaries through end of prompt.
+        let mut boundaries = Vec::new();
+        while prompt.cursor < prompt.tokens.len() {
+            let next = lone_natural_chunk_end(&prompt, prompt.cursor, PrecisionMode::Auto, None);
+            assert_eq!(next, prompt.schedule.end(prompt.cursor, prompt.tokens.len()));
+            boundaries.push(next);
+            prompt.cursor = next;
+        }
+        assert_eq!(boundaries, vec![8192, 12288, 16384]);
+
+        // Exact and multimodal keep raw schedule.end without stop or grid realignment.
+        let mut exact_prompt = pending_prompt(16 * 1024, 4096);
+        exact_prompt.cursor = 1024;
+        exact_prompt.stop = Some(2048);
+        assert_eq!(
+            lone_natural_chunk_end(&exact_prompt, 1024, PrecisionMode::Exact, None),
+            5120
+        );
+        exact_prompt.multimodal = true;
+        assert_eq!(
+            lone_natural_chunk_end(&exact_prompt, 1024, PrecisionMode::Auto, None),
+            5120
         );
     }
 

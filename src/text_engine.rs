@@ -52,9 +52,10 @@ use crate::{
     scheduler::{Rotation, decode_width, MAX_PREFILL_LANES},
     session_cache::{BlockChain, CacheScope, Domain, Restored, SnapshotPlan, shared_prefix_boundary},
     text::{
-        CohortOrder, CohortPrefill, CopyStep, DFlash2Step, DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep,
-        OwnedVisionSpan, PrefillPause, PrefillUntil, SNAPSHOT_BLOCK, SavepointId, StreamingWeights,
-        TextError, TextModel, TextSession,
+        CONCURRENT_PREFILL_CHUNK_CAP, CohortOrder, CohortPrefill, CopyStep, DFlash2Step,
+        DeepSeekCopyStep, MTP_VERIFY_ROWS, MtpStep, OwnedVisionSpan, PrefillPause, PrefillUntil,
+        SNAPSHOT_BLOCK, SavepointId, StreamingWeights, TextError, TextModel, TextSession,
+        current_concurrent_prefill_cap, with_concurrent_prefill_cap,
     },
     vision::{DecodedImageInput, ImageEmbedding, VisionEncoder, VisionSpec},
 };
@@ -71,6 +72,9 @@ pub const PREFILL_SHORT_BURST_LIMIT: u32 = 3;
 /// Device time that prefill takes after a decode step before the lanes that decode run again. A
 /// step that the device cannot stop runs to its end first.
 pub const PREFILL_SLICE: Duration = Duration::from_millis(100);
+
+/// Symmetric clamp on decode and prefill fairness credit (2 * PREFILL_SLICE = 200 ms).
+const BALANCE_CAP: i128 = (2 * PREFILL_SLICE.as_nanos()) as i128;
 
 /// Resolve a lane's precision plan and report an invalid candidate override.
 pub fn try_lane_plan(
@@ -741,6 +745,9 @@ pub struct TextEngine {
     balance: i128,
     /// Prefill device time since the last decode step while lanes decode.
     prefill_run: Duration,
+    /// Set when prefill hits `PREFILL_SLICE` while decode lanes are ready, ensuring one decode
+    /// heartbeat runs next without discarding positive prefill credit still owed in `balance`.
+    decode_due: bool,
     /// Lanes that failed in the last tick while their prefill cohort stayed held by peers.
     failed_cohorts: Vec<(LaneId, u64)>,
     /// The device keeps state of lanes that ended.
@@ -767,6 +774,7 @@ impl TextEngine {
             capture_cursor: 0,
             balance: 0,
             prefill_run: Duration::ZERO,
+            decode_due: false,
             failed_cohorts: Vec::new(),
             retired: false,
             retired_lanes: Vec::new(),
@@ -888,8 +896,11 @@ impl TextEngine {
     /// Free the state of lanes that ended once no lane decodes. Call after the events of a
     /// tick are handled, when every lane that ended in it is released.
     pub fn settle(&mut self) {
-        if self.retired && !self.decoding() {
-            self.release_retired("idle");
+        if !self.decoding() {
+            self.decode_due = false;
+            if self.retired {
+                self.release_retired("idle");
+            }
         }
     }
 
@@ -1292,21 +1303,24 @@ impl TextEngine {
         if !events.is_empty() {
             return events;
         }
-        // Prefill runs this tick when nothing decodes or prefill is owed device time. Read the
-        // ready lanes again after the exports, which can fail and close lanes.
-        let prefill_turn = self.ready_decode().is_empty() || self.balance > 0;
+        // Prefill runs this tick when nothing decodes or prefill is owed device time without a
+        // pending decode heartbeat. Read the ready lanes again after exports, which can close lanes.
+        let prefill_turn = self.ready_decode().is_empty() || (!self.decode_due && self.balance > 0);
         self.capture(prefill_turn, &mut events);
         let decode = self.ready_decode();
         let prefill = self.ready_prefill();
         let both = !decode.is_empty() && !prefill.is_empty();
         let run_decode = match (decode.is_empty(), prefill.is_empty()) {
             (true, true) => {
+                self.balance = 0;
+                self.prefill_run = Duration::ZERO;
+                self.decode_due = false;
                 self.settle();
                 return events;
             }
             (false, true) => true,
             (true, false) => false,
-            (false, false) => self.balance <= 0,
+            (false, false) => self.decode_due || self.balance <= 0,
         };
         if !run_decode {
             self.release_retired("prefill");
@@ -1333,13 +1347,10 @@ impl TextEngine {
         self.prefill_run = if both && !run_decode { self.prefill_run + spent } else { Duration::ZERO };
         self.balance = match (both, run_decode) {
             (false, _) => 0,
-            (true, true) => self.balance + nanos,
-            (true, false) => self.balance - nanos,
+            (true, true) => (self.balance + nanos).clamp(-BALANCE_CAP, BALANCE_CAP),
+            (true, false) => (self.balance - nanos).clamp(-BALANCE_CAP, BALANCE_CAP),
         };
-        if self.prefill_run >= PREFILL_SLICE {
-            // The slice is over, so decode runs next. Device time it still owes is dropped.
-            self.balance = self.balance.min(0);
-        }
+        self.decode_due = both && !run_decode && self.prefill_run >= PREFILL_SLICE;
     }
 
     fn lane(&self, id: LaneId) -> Option<&Lane> {
@@ -1653,20 +1664,39 @@ impl TextEngine {
                 // advance alongside long prompts without starving them across three steps.
                 let long_head = rotated(long, self.long_prefill_cursor).find(|&slot| compatible(slot));
                 let short_limit = MAX_BATCH - usize::from(long_head.is_some());
-                let mut group: Vec<usize> = std::iter::once(lead)
-                    .chain(candidates.iter().copied().filter(|&slot| {
-                        slot != lead && short_slots.binary_search(&slot).is_ok() && compatible(slot)
-                    }))
-                    .take(short_limit)
-                    .collect();
-                if let Some(long_slot) = long_head {
-                    group.push(long_slot);
-                    for slot in rotated(long, self.long_prefill_cursor) {
-                        if group.len() == MAX_BATCH {
-                            break;
+                let extra_shorts = candidates.iter().copied().filter(|&slot| {
+                    slot != lead && short_slots.binary_search(&slot).is_ok() && compatible(slot)
+                });
+                let mut group = Vec::with_capacity(MAX_BATCH);
+                group.push(lead);
+                if slice.is_some() {
+                    // Under concurrent decode the tightened row budget fits two 1024-row lanes,
+                    // so place long_head right after lead to advance both classes on every step.
+                    if let Some(long_slot) = long_head {
+                        group.push(long_slot);
+                    }
+                    group.extend(extra_shorts.take(short_limit.saturating_sub(1)));
+                    if let Some(long_slot) = long_head {
+                        for slot in rotated(long, self.long_prefill_cursor) {
+                            if group.len() == MAX_BATCH {
+                                break;
+                            }
+                            if slot != long_slot && compatible(slot) {
+                                group.push(slot);
+                            }
                         }
-                        if slot != long_slot && compatible(slot) {
-                            group.push(slot);
+                    }
+                } else {
+                    group.extend(extra_shorts.take(short_limit.saturating_sub(1)));
+                    if let Some(long_slot) = long_head {
+                        group.push(long_slot);
+                        for slot in rotated(long, self.long_prefill_cursor) {
+                            if group.len() == MAX_BATCH {
+                                break;
+                            }
+                            if slot != long_slot && compatible(slot) {
+                                group.push(slot);
+                            }
                         }
                     }
                 }
@@ -1691,7 +1721,10 @@ impl TextEngine {
                 || (long_turn && !forced && (interrupts.arrived)())
                 || slice.is_some_and(|slice| now.saturating_sub(start) >= slice)
         };
-        let Some(outcomes) = self.device.prefill_until(&group, &readouts, &mut stop) else {
+        let cap = slice.map(|_| CONCURRENT_PREFILL_CHUNK_CAP);
+        let Some(outcomes) = with_concurrent_prefill_cap(cap, || {
+            self.device.prefill_until(&group, &readouts, &mut stop)
+        }) else {
             self.paused.push(PausedPrefill { slots: group, long: long_turn, forced });
             return;
         };
@@ -1805,7 +1838,27 @@ impl TextEngine {
             }
         }
         if !sampled.is_empty() {
-            sampled.append(&mut plain);
+            let copy_eligible = |slot: usize| -> bool {
+                let facts = self.device.facts(slot);
+                let remaining = usize::try_from(
+                    self.lanes[slot].as_ref().expect("open lane").remaining(),
+                )
+                .unwrap_or(usize::MAX);
+                facts.copy_ready && facts.context_left >= 2 && remaining >= 2
+            };
+            let (copy_plain, single_plain): (Vec<_>, Vec<_>) =
+                plain.drain(..).partition(|&(slot, _)| copy_eligible(slot));
+            // Only decouple copy-capable greedy lanes when the device can run copy_step or
+            // copy_batch for them. Otherwise merge into decode_sampled to share one weight read.
+            let can_run_copy = copy_plain.len() == 1
+                || (copy_plain.len() >= 2 && self.device.batch_copy());
+            if can_run_copy {
+                plain = copy_plain;
+                sampled.extend(single_plain);
+            } else {
+                sampled.extend(copy_plain);
+                sampled.extend(single_plain);
+            }
             let inputs: Vec<_> = sampled.iter().map(|&(slot, token)| {
                 (slot, token, self.slot(slot).readout.clone())
             }).collect();
@@ -2967,16 +3020,21 @@ impl Device for ModelDevice<'_> {
         &mut self, slots: &[usize], readouts: &[Readout], stop: &mut dyn FnMut(Duration) -> bool,
     ) -> Option<Vec<Result<CohortPrefill, TextError>>> {
         let (origin, model) = (self.origin, self.model);
+        let cap = current_concurrent_prefill_cap();
         let mut poll = || stop(origin.elapsed());
         let held = self.paused.iter().position(|(held, _)| held == slots);
         if held.is_none() {
             let planned_rows = if let &[slot] = slots {
-                vec![self.lane(slot).session.next_prefill_chunk_tokens().unwrap_or(0)]
+                vec![self.lane(slot).session.next_prefill_chunk_tokens_with_cap(cap).unwrap_or(0)]
             } else {
                 let refs: Vec<&TextSession<'_>> = slots.iter().map(|&slot| &self.lane(slot).session).collect();
                 model
-                    .plan_cohort_lane_rows(&refs, CohortOrder::Fair)
-                    .unwrap_or_else(|_| refs.iter().map(|s| s.next_prefill_chunk_tokens().unwrap_or(0)).collect())
+                    .plan_cohort_lane_rows_with_cap(&refs, CohortOrder::Fair, cap)
+                    .unwrap_or_else(|_| {
+                        refs.iter()
+                            .map(|s| s.next_prefill_chunk_tokens_with_cap(cap).unwrap_or(0))
+                            .collect()
+                    })
             };
             let checks: Vec<Result<(), TextError>> = slots
                 .iter()
@@ -2999,8 +3057,10 @@ impl Device for ModelDevice<'_> {
         let until = PrefillUntil { pause: &mut pause, poll: &mut poll };
         let outcomes = if let &[slot] = slots {
             let readout = &readouts[0];
-            self.lane_mut(slot).session.prefill_step_until(&readout.spec, readout.mask_words(), until)
-                .map(|seed| seed.map(|seed| vec![CohortPrefill { chunks: Vec::new(), seed }]))
+            self.lane_mut(slot)
+                .session
+                .prefill_step_until_capped(&readout.spec, readout.mask_words(), until, cap)
+                .map(|outcome| outcome.map(|outcome| vec![outcome]))
         } else {
             let sampling: Vec<(&SamplingSpec, Option<&[u32]>)> = readouts
                 .iter()
@@ -3008,7 +3068,13 @@ impl Device for ModelDevice<'_> {
                 .collect();
             let mut lanes = self.group(slots);
             let mut sessions: Vec<&mut TextSession<'_>> = lanes.iter_mut().map(|lane| &mut lane.session).collect();
-            model.prefill_cohort_until_sampled(&mut sessions, CohortOrder::Fair, Some(until), Some(&sampling))
+            model.prefill_cohort_until_sampled_with_cap(
+                &mut sessions,
+                CohortOrder::Fair,
+                Some(until),
+                Some(&sampling),
+                cap,
+            )
         };
         match outcomes {
             Ok(Some(outcomes)) => Some(outcomes.into_iter().map(Ok).collect()),
@@ -3604,6 +3670,10 @@ mod tests {
         layers: usize,
         /// What a greedy decode step costs (10 ms when unset).
         decode_cost: Option<Duration>,
+        /// Optional sequence of decode step costs consumed in order before falling back to `decode_cost`.
+        decode_costs: std::collections::VecDeque<Duration>,
+        /// What a prefill step costs when `layers == 0` (50 ms when unset).
+        prefill_cost: Option<Duration>,
         /// The slots of each stopped step and the layers it ran.
         held: Vec<(Vec<usize>, usize)>,
         /// How often a prefill step asked whether to stop.
@@ -3648,6 +3718,10 @@ mod tests {
 
         fn chunk(&mut self, slot: usize) -> Option<u32> {
             let rows = self.chunk_rows.unwrap_or(100);
+            self.chunk_with_rows(slot, rows)
+        }
+
+        fn chunk_with_rows(&mut self, slot: usize, rows: usize) -> Option<u32> {
             let lane = self.lane(slot);
             lane.cursor = (lane.cursor + rows).min(lane.prompt);
             (lane.cursor == lane.prompt).then(|| {
@@ -3877,13 +3951,40 @@ mod tests {
                 }
             }
             Some(match slots {
-                &[slot] => vec![self.prefill(slot, &readouts[0]).map(|seed| CohortPrefill { chunks: Vec::new(), seed })],
+                &[slot] => {
+                    let cap = (self.layers == 0)
+                        .then(current_concurrent_prefill_cap)
+                        .flatten();
+                    let natural_rows = self.chunk_rows.unwrap_or(100);
+                    let lane = self.lanes[slot].as_ref().unwrap();
+                    let remaining = lane.prompt.saturating_sub(lane.cursor);
+                    let natural_step = remaining.min(natural_rows);
+                    let can_cap = cap.is_some_and(|cap| {
+                        cap > 0
+                            && !lane.has_media
+                            && lane.mode.allows_certified_defaults()
+                            && natural_step > cap
+                    });
+                    if can_cap {
+                        let capped_rows = cap.unwrap();
+                        self.calls.borrow_mut().push(Call::Prefill(slot));
+                        self.clock += self.prefill_cost.unwrap_or(Duration::from_millis(50));
+                        let outcome = self.check_snapshot(slot, SnapshotFaultAt::Prefill).map(|()| {
+                            let seed = self.chunk_with_rows(slot, capped_rows);
+                            let seed = self.apply_prefill_readout(seed, &readouts[0]);
+                            CohortPrefill { chunks: vec![capped_rows], seed }
+                        });
+                        vec![outcome]
+                    } else {
+                        vec![self.prefill(slot, &readouts[0]).map(|seed| CohortPrefill { chunks: Vec::new(), seed })]
+                    }
+                }
                 _ => self.prefill_cohort(slots, readouts),
             })
         }
         fn prefill(&mut self, slot: usize, readout: &Readout) -> Result<Option<u32>, TextError> {
             self.calls.borrow_mut().push(Call::Prefill(slot));
-            self.clock += Duration::from_millis(50);
+            self.clock += self.prefill_cost.unwrap_or(Duration::from_millis(50));
             self.check_snapshot(slot, SnapshotFaultAt::Prefill)?;
             let seed = self.cohort_chunk(&[slot])[0];
             Ok(self.apply_prefill_readout(seed, readout))
@@ -3918,7 +4019,11 @@ mod tests {
         }
         fn decode(&mut self, lanes: &[(usize, u32)]) -> Vec<Result<u32, TextError>> {
             self.calls.borrow_mut().push(Call::Decode(lanes.iter().map(|l| l.0).collect()));
-            self.clock += self.decode_cost.unwrap_or(Duration::from_millis(10));
+            self.clock += self
+                .decode_costs
+                .pop_front()
+                .or(self.decode_cost)
+                .unwrap_or(Duration::from_millis(10));
             let plans: Vec<Plan> = lanes.iter().map(|&(slot, _)| self.facts(slot).plain_plan).collect();
             let effective = precision::effective_decode_plans_with_nax_guard(
                 &plans,
@@ -6507,19 +6612,256 @@ mod tests {
         assert_eq!(*calls.borrow(), vec![Call::CopyBatch(vec![(0, 6), (1, 6)])]);
         assert_eq!(tokens_of(&events, l0).len(), 3);
         assert_eq!(tokens_of(&events, l1).len(), 3);
-        // Attach mask to l0 -> switches to sampled batch readout.
+        // Attach mask to l0 -> l0 switches to sampled readout while copy-ready l1 keeps copy_step.
         let mut mask = TokenMask::empty(64);
         mask.set(42);
         engine.set_mask(l0, Some(Arc::new(mask)));
         calls.borrow_mut().clear();
         events.extend(engine.tick());
-        assert!(calls.borrow().contains(&Call::SampledBatch(vec![0, 1])));
+        assert_eq!(*calls.borrow(), vec![Call::SampledBatch(vec![0]), Call::Sampled(0), Call::Copy(1)]);
         assert_eq!(tokens_of(&events, l0).last(), Some(&42));
+        assert_eq!(tokens_of(&events, l1).len(), 5);
         // Clear mask -> restores copy_batch.
         engine.set_mask(l0, None);
         calls.borrow_mut().clear();
         events.extend(engine.tick());
-        assert_eq!(*calls.borrow(), vec![Call::CopyBatch(vec![(0, 3), (1, 3)])]);
+        assert_eq!(*calls.borrow(), vec![Call::CopyBatch(vec![(0, 3), (1, 2)])]);
+    }
+
+    #[test]
+    fn charge_preserves_positive_credit_across_decode_heartbeat_and_clamps_negative_debt() {
+        // Part 1: Decode burst (250 ms) followed by 40 ms decode steps and 100 ms prefill steps.
+        let mut decode_costs = std::collections::VecDeque::from([
+            Duration::from_millis(250),
+            Duration::from_millis(40),
+            Duration::from_millis(40),
+        ]);
+        let mut fake = Fake {
+            chunk_rows: Some(1024),
+            decode_cost: Some(Duration::from_millis(40)),
+            prefill_cost: Some(Duration::from_millis(100)),
+            ..Fake::default()
+        };
+        fake.decode_costs.append(&mut decode_costs);
+        let (mut engine, calls) = engine_with(fake);
+        let _live = engine.admit(auto(100, 1000)).unwrap().0;
+        engine.tick();
+        let _prefilling = engine.admit(auto(4096, 1)).unwrap().0;
+        calls.borrow_mut().clear();
+
+        // Tick 1: decode runs 250 ms -> balance clamps to +BALANCE_CAP (+200 ms), decode_due = false.
+        engine.tick();
+        assert!(matches!(calls.borrow().last(), Some(Call::Decode(_))));
+        assert_eq!(engine.balance, BALANCE_CAP);
+        assert!(!engine.decode_due);
+
+        // Tick 2: prefill runs 100 ms -> balance = +100 ms (not zeroed), decode_due = true.
+        engine.tick();
+        assert_eq!(calls.borrow().last(), Some(&Call::Prefill(1)));
+        assert_eq!(engine.balance, PREFILL_SLICE.as_nanos() as i128);
+        assert!(engine.decode_due);
+
+        // Tick 3: decode_due forces one 40 ms decode heartbeat -> balance = +140 ms, decode_due = false.
+        engine.tick();
+        assert!(matches!(calls.borrow().last(), Some(Call::Decode(_))));
+        assert_eq!(engine.balance, Duration::from_millis(140).as_nanos() as i128);
+        assert!(!engine.decode_due);
+
+        // Tick 4: positive credit was preserved, so prefill runs immediately after the heartbeat.
+        engine.tick();
+        assert_eq!(calls.borrow().last(), Some(&Call::Prefill(1)));
+        assert_eq!(engine.balance, Duration::from_millis(40).as_nanos() as i128);
+        assert!(engine.decode_due);
+
+        // Part 2: Large uninterruptible prefill (600 ms) clamps negative debt at -BALANCE_CAP (-200 ms).
+        let fake2 = Fake {
+            chunk_rows: Some(1024),
+            decode_cost: Some(Duration::from_millis(100)),
+            prefill_cost: Some(Duration::from_millis(600)),
+            ..Fake::default()
+        };
+        let (mut engine2, calls2) = engine_with(fake2);
+        let _live2 = engine2.admit(auto(100, 1000)).unwrap().0;
+        engine2.tick();
+        let _long2 = engine2.admit(auto(4096, 1)).unwrap().0;
+        calls2.borrow_mut().clear();
+
+        // Decode 100 ms -> balance = +100 ms.
+        engine2.tick();
+        assert!(matches!(calls2.borrow().last(), Some(Call::Decode(_))));
+        // Prefill 600 ms -> balance clamps to -200 ms instead of -500 ms.
+        engine2.tick();
+        assert_eq!(calls2.borrow().last(), Some(&Call::Prefill(1)));
+        assert_eq!(engine2.balance, -BALANCE_CAP);
+        assert!(engine2.decode_due);
+
+        // Decode only runs 3 steps (300 ms) to cross > 0, never 6 steps (600 ms).
+        for _ in 0..3 {
+            engine2.tick();
+            assert!(matches!(calls2.borrow().last(), Some(Call::Decode(_))));
+        }
+        engine2.tick();
+        assert_eq!(calls2.borrow().last(), Some(&Call::Prefill(1)));
+    }
+
+    #[test]
+    fn concurrent_prefill_caps_non_exact_lane_and_marks_ragged_without_affecting_exact_or_solo() {
+        // Solo W=1 Auto keeps full 4096 chunk and ragged == false.
+        let (mut solo_engine, _) = engine_with(Fake { chunk_rows: Some(4096), ..Fake::default() });
+        let solo = solo_engine.admit(auto(8192, 1)).unwrap().0;
+        solo_engine.tick();
+        let solo_lane = solo_engine.lane(solo).unwrap();
+        assert_eq!(solo_lane.prefilled, 4096);
+        assert!(!solo_lane.ragged);
+
+        // Concurrent Auto (both == true) caps chunk to 1024 and marks ragged == true.
+        let (mut auto_engine, _) = engine_with(Fake { chunk_rows: Some(4096), ..Fake::default() });
+        let _live = auto_engine.admit(auto(100, 1000)).unwrap().0;
+        auto_engine.tick();
+        let auto_lane_id = auto_engine.admit(auto(8192, 1)).unwrap().0;
+        // Tick 1 runs decode (+10 ms balance), Tick 2 runs capped prefill.
+        auto_engine.tick();
+        auto_engine.tick();
+        let auto_lane = auto_engine.lane(auto_lane_id).unwrap();
+        assert_eq!(auto_lane.prefilled, CONCURRENT_PREFILL_CHUNK_CAP as u64);
+        assert!(auto_lane.ragged);
+
+        // Concurrent Exact (both == true) stays uncapped at 4096 with ragged == false.
+        let (mut exact_engine, _) = engine_with(Fake { chunk_rows: Some(4096), ..Fake::default() });
+        let _live = exact_engine.admit(auto(100, 1000)).unwrap().0;
+        exact_engine.tick();
+        let exact_lane_id = exact_engine.admit(spec(8192, 1, PrecisionMode::Exact, true, false)).unwrap().0;
+        exact_engine.tick();
+        exact_engine.tick();
+        let exact_lane = exact_engine.lane(exact_lane_id).unwrap();
+        assert_eq!(exact_lane.prefilled, 4096);
+        assert!(!exact_lane.ragged);
+    }
+
+    #[test]
+    fn decode_step_decouples_copy_ready_greedy_from_sampled_while_merging_plain_greedy() {
+        // Case 1: sampled + 1 copy_ready greedy -> SampledBatch([0]) + Copy(1) with multi-token commit.
+        {
+            let (mut engine, calls) = engine_with(Fake { copy_ready: true, ..Fake::default() });
+            let mut events = Vec::new();
+            let s0 = engine.admit(spec(100, 6, PrecisionMode::Exact, false, false)).unwrap().0;
+            let g1 = engine.admit(spec(100, 6, PrecisionMode::Exact, true, false)).unwrap().0;
+            // Prefill both Exact lanes so `lane.cursor == lane.prompt` and `copy_ready` activates.
+            while tokens_of(&events, g1).is_empty() {
+                events.extend(engine.tick());
+            }
+            calls.borrow_mut().clear();
+            let before_s0 = tokens_of(&events, s0).len();
+            let before_g1 = tokens_of(&events, g1).len();
+            engine.decode_step(&[0, 1], &mut events);
+            assert_eq!(
+                *calls.borrow(),
+                vec![Call::SampledBatch(vec![0]), Call::Sampled(0), Call::Copy(1)]
+            );
+            assert_eq!(tokens_of(&events, s0).len(), before_s0 + 1);
+            assert_eq!(tokens_of(&events, g1).len(), before_g1 + 2);
+        }
+
+        // Case 2: sampled + 2 copy_ready greedy + batch_copy = true -> SampledBatch([0]) + CopyBatch([1, 2]).
+        {
+            let (mut engine, calls) = engine_with(Fake {
+                copy_ready: true,
+                batch_copy: true,
+                ..Fake::default()
+            });
+            let mut events = Vec::new();
+            let s0 = engine.admit(spec(100, 20, PrecisionMode::Exact, false, false)).unwrap().0;
+            let g1 = engine.admit(spec(100, 20, PrecisionMode::Exact, true, false)).unwrap().0;
+            let g2 = engine.admit(spec(100, 20, PrecisionMode::Exact, true, false)).unwrap().0;
+            while tokens_of(&events, g2).is_empty() {
+                events.extend(engine.tick());
+            }
+            calls.borrow_mut().clear();
+            let before_s0 = tokens_of(&events, s0).len();
+            let before_g1 = tokens_of(&events, g1).len();
+            let before_g2 = tokens_of(&events, g2).len();
+            let rem1 = usize::try_from(engine.lane(g1).unwrap().remaining()).unwrap();
+            let rem2 = usize::try_from(engine.lane(g2).unwrap().remaining()).unwrap();
+            assert!(rem1 >= 2 && rem2 >= 2);
+            engine.decode_step(&[0, 1, 2], &mut events);
+            assert_eq!(
+                *calls.borrow(),
+                vec![
+                    Call::SampledBatch(vec![0]),
+                    Call::Sampled(0),
+                    Call::CopyBatch(vec![(1, rem1), (2, rem2)]),
+                ]
+            );
+            assert_eq!(tokens_of(&events, s0).len(), before_s0 + 1);
+            assert_eq!(tokens_of(&events, g1).len(), before_g1 + 2);
+            assert_eq!(tokens_of(&events, g2).len(), before_g2 + 2);
+        }
+
+        // Case 3: sampled + 2 copy_ready greedy + batch_copy = false -> merged into SampledBatch.
+        {
+            let (mut engine, calls) = engine_with(Fake {
+                copy_ready: true,
+                batch_copy: false,
+                ..Fake::default()
+            });
+            let mut events = Vec::new();
+            engine.admit(spec(100, 20, PrecisionMode::Exact, false, false)).unwrap();
+            engine.admit(spec(100, 20, PrecisionMode::Exact, true, false)).unwrap();
+            let g2 = engine.admit(spec(100, 20, PrecisionMode::Exact, true, false)).unwrap().0;
+            while tokens_of(&events, g2).is_empty() {
+                events.extend(engine.tick());
+            }
+            calls.borrow_mut().clear();
+            engine.decode_step(&[0, 1, 2], &mut events);
+            assert_eq!(
+                *calls.borrow(),
+                vec![
+                    Call::SampledBatch(vec![0, 1, 2]),
+                    Call::Sampled(0),
+                    Call::Sampled(1),
+                    Call::Sampled(2),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_mixed_prefill_places_long_head_second_so_tight_budget_never_starves_long() {
+        // Simulate 1 active decode + 3 short (1024) + 1 long (8192) under a 2-lane (2048-row)
+        // concurrent cohort budget: every prefill step must advance the long lane.
+        let (mut engine, calls) = engine_with(Fake {
+            chunk_rows: Some(1024),
+            cohort_width: Some(2),
+            decode_cost: Some(Duration::from_millis(120)),
+            prefill_cost: Some(Duration::from_millis(100)),
+            ..Fake::default()
+        });
+        let _live = engine.admit(auto(100, 1000)).unwrap().0;
+        engine.tick();
+        let _s1 = engine.admit(auto(1024, 100)).unwrap().0;
+        let _s2 = engine.admit(auto(1024, 100)).unwrap().0;
+        let _s3 = engine.admit(auto(1024, 100)).unwrap().0;
+        let long = engine.admit(auto(8192, 100)).unwrap().0;
+        calls.borrow_mut().clear();
+
+        let mut prefill_steps = 0usize;
+        let mut prev_long_prefilled = 0u64;
+        while prefill_steps < 3 {
+            let before = calls.borrow().len();
+            engine.tick();
+            if let Some(Call::Cohort(group)) = calls.borrow().get(before).cloned() {
+                prefill_steps += 1;
+                assert_eq!(group[1], long.slot as usize, "step {prefill_steps}: {group:?}");
+                let now_prefilled = engine.lane(long).unwrap().prefilled;
+                assert_eq!(
+                    now_prefilled,
+                    prev_long_prefilled + 1024,
+                    "long lane must advance on every concurrent mixed prefill step"
+                );
+                prev_long_prefilled = now_prefilled;
+            }
+        }
+        assert_eq!(prefill_steps, 3);
     }
 
     #[test]
